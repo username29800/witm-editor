@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- witmed syntax definition: C and C++. -->
+<syntax name="C/C++" extensions="c h cc cpp cxx hh hpp hxx">
+  <region class="comment" start="//"/>
+  <region class="comment" start="/*" end="*/" multiline="true"/>
+  <pattern class="preproc" regex="^\s*#\s*[A-Za-z_]+"/>
+  <region class="string" start="&quot;" end="&quot;" escape="\"/>
+  <pattern class="string" regex="'(\\.|[^'\\])+'"/>
+  <keywords class="keyword">
+    auto break case catch class const constexpr continue default delete do else enum
+    explicit extern for friend goto if inline namespace new noexcept operator private
+    protected public register return sizeof static static_cast struct switch template
+    this throw try typedef typename union using virtual volatile while
+  </keywords>
+  <keywords class="type">
+    bool char double float int long short signed unsigned void size_t int8_t int16_t
+    int32_t int64_t uint8_t uint16_t uint32_t uint64_t
+  </keywords>
+  <keywords class="constant">true false NULL nullptr</keywords>
+  <pattern class="number" regex="\b(0[xX][0-9a-fA-F']+|[0-9][0-9']*(\.[0-9']*)?([eE][+-]?[0-9]+)?)[uUlLfF]*\b"/>
+</syntax>

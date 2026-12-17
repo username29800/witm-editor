@@ -7,3 +7,5 @@ license.workspace = true
 
 [dependencies]
 unicode-segmentation = "1"
+roxmltree = "0.20"
+regex = "1"

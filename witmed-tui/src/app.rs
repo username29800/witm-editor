@@ -3,6 +3,7 @@
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
+use witmed_core::syntax::{Highlighter, SyntaxSet};
 use witmed_core::{BarAction, Editor, Key};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,10 +46,20 @@ pub struct App {
     pub win_hcol: usize,
     /// Clickable regions from the last frame.
     pub hits: Vec<(Rect, Hit)>,
+    pub syntaxes: SyntaxSet,
+    /// Highlighter for the current file, chosen by its path.
+    pub highlighter: Option<Highlighter>,
+    /// Path the highlighter was chosen for (`None` until the first choice).
+    highlighted_path: Option<Option<String>>,
 }
 
 impl App {
+    #[cfg(test)]
     pub fn new(ed: Editor) -> Self {
+        App::with_syntaxes(ed, SyntaxSet::builtin())
+    }
+
+    pub fn with_syntaxes(ed: Editor, syntaxes: SyntaxSet) -> Self {
         App {
             ed,
             bar_pos: BarPos::Top,
@@ -59,7 +70,19 @@ impl App {
             win_top: 0,
             win_hcol: 0,
             hits: Vec::new(),
+            syntaxes,
+            highlighter: None,
+            highlighted_path: None,
         }
+    }
+
+    /// Pick the syntax again when the file path changed (open, new, save as).
+    pub fn refresh_syntax(&mut self) {
+        if self.highlighted_path.as_ref() == Some(&self.ed.path) {
+            return;
+        }
+        self.highlighter = self.ed.path.as_deref().and_then(|p| self.syntaxes.for_path(p)).map(Highlighter::new);
+        self.highlighted_path = Some(self.ed.path.clone());
     }
 
     pub fn key(&mut self, key: Key) {

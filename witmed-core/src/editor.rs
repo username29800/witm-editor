@@ -334,6 +334,8 @@ pub struct Editor {
     armed: Option<Key>,
     prev_armed: Option<Key>,
     goal_col: Option<usize>,
+    /// Bumped on every document change; lets frontends invalidate caches.
+    doc_version: u64,
     history: History,
     pending: Vec<Edit>,
     pending_cursor: Pos,
@@ -378,6 +380,7 @@ impl Editor {
             armed: None,
             prev_armed: None,
             goal_col: None,
+            doc_version: 0,
             history: History::default(),
             pending: Vec::new(),
             pending_cursor: Pos::default(),
@@ -470,8 +473,14 @@ impl Editor {
 
     // ------------------------------------------------------------- recording
 
+    /// Changes whenever the document text changes (edits, undo/redo, open, new).
+    pub fn doc_version(&self) -> u64 {
+        self.doc_version
+    }
+
     fn apply(&mut self, e: Edit) {
         e.apply(&mut self.doc);
+        self.doc_version += 1;
         for m in &mut self.dup.cursors {
             *m = e.adjust(*m);
         }
@@ -533,6 +542,7 @@ impl Editor {
             Some(p) => {
                 self.cursor = self.clamp(p);
                 self.dirty = true;
+                self.doc_version += 1;
             }
             None => self.message = Some(self.lang.pick("Nothing to undo", "되돌릴 작업이 없습니다").into()),
         }
@@ -543,6 +553,7 @@ impl Editor {
             Some(p) => {
                 self.cursor = self.clamp(p);
                 self.dirty = true;
+                self.doc_version += 1;
             }
             None => self.message = Some(self.lang.pick("Nothing to redo", "다시 실행할 작업이 없습니다").into()),
         }
@@ -1157,6 +1168,7 @@ impl Editor {
         self.goal_col = None;
         self.history = History::default();
         self.pending.clear();
+        self.doc_version += 1;
     }
 
     fn persist_snippets(&mut self, ok: String) {

@@ -6,6 +6,7 @@
 pub mod buffer;
 pub mod editor;
 pub mod i18n;
+pub mod syntax;
 pub mod text;
 
 pub use buffer::{Document, Eol, Pos};

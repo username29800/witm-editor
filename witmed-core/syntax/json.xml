@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- witmed syntax definition: JSON. Keys are matched before plain strings. -->
+<syntax name="JSON" extensions="json jsonc geojson" filenames=".babelrc .eslintrc">
+  <region class="comment" start="//"/>
+  <region class="comment" start="/*" end="*/" multiline="true"/>
+  <pattern class="property" regex="&quot;(\\.|[^&quot;\\])*&quot;\s*:"/>
+  <region class="string" start="&quot;" end="&quot;" escape="\"/>
+  <keywords class="constant">true false null</keywords>
+  <pattern class="number" regex="-?\b[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?\b"/>
+</syntax>

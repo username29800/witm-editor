@@ -4,6 +4,7 @@
 
 mod app;
 mod render;
+mod syntaxref;
 
 use std::collections::BTreeMap;
 use std::io::{self, stdout};
@@ -102,10 +103,18 @@ fn load(path: Option<String>, lang: Lang) -> Result<Editor, String> {
     Ok(ed)
 }
 
+enum Command {
+    Edit,
+    Help,
+    RegisterSyntax(String),
+    UnregisterSyntax(String),
+    ListSyntax,
+}
+
 struct Args {
     path: Option<String>,
     lang: Lang,
-    help: bool,
+    command: Command,
 }
 
 /// `witmed [--lang en|ko] [FILE]`; `WITMED_LANG` sets the default language.
@@ -114,36 +123,127 @@ fn parse_args() -> Result<Args, String> {
         Ok(v) if !v.is_empty() => Lang::parse(&v).ok_or(format!("WITMED_LANG: unknown language '{v}' (use en or ko)"))?,
         _ => Lang::default(),
     };
-    let (mut path, mut help) = (None, false);
+    let (mut path, mut command) = (None, Command::Edit);
     let mut it = std::env::args().skip(1);
-    while let Some(arg) = it.next() {
-        let value = if arg == "--lang" {
-            Some(it.next().ok_or("--lang needs a value (en or ko)")?)
+    /// `--name value` or `--name=value`.
+    fn option_value(arg: &str, name: &str, it: &mut impl Iterator<Item = String>) -> Result<Option<String>, String> {
+        if arg == name {
+            it.next().map(Some).ok_or(format!("{name} needs a value"))
         } else {
-            arg.strip_prefix("--lang=").map(str::to_owned)
-        };
-        if let Some(v) = value {
+            Ok(arg.strip_prefix(name).and_then(|r| r.strip_prefix('=')).map(str::to_owned))
+        }
+    }
+    while let Some(arg) = it.next() {
+        if let Some(v) = option_value(&arg, "--lang", &mut it)? {
             lang = Lang::parse(&v).ok_or(format!("--lang: unknown language '{v}' (use en or ko)"))?;
+        } else if let Some(v) = option_value(&arg, "--register-syntax", &mut it)? {
+            command = Command::RegisterSyntax(v);
+        } else if let Some(v) = option_value(&arg, "--unregister-syntax", &mut it)? {
+            command = Command::UnregisterSyntax(v);
+        } else if arg == "--list-syntax" {
+            command = Command::ListSyntax;
         } else if arg == "-h" || arg == "--help" {
-            help = true;
+            command = Command::Help;
+        } else if arg.starts_with("--") {
+            return Err(format!("unknown option '{arg}' (see --help)"));
         } else if path.is_none() {
             path = Some(arg);
         } else {
             return Err(format!("unexpected argument '{arg}'"));
         }
     }
-    Ok(Args { path, lang, help })
+    Ok(Args { path, lang, command })
+}
+
+/// Run a syntax-registry command; returns the process exit code.
+fn syntax_command(command: &Command, lang: Lang) -> i32 {
+    let dir = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("witmed: {e}");
+            return 1;
+        }
+    };
+    let reffile = dir.join(syntaxref::REF_FILE);
+    let result = match command {
+        Command::RegisterSyntax(file) => syntaxref::register(&dir, file, lang).map(|name| {
+            println!(
+                "{}",
+                lang.pick(
+                    format!("Registered {file} ({name}) in {}", reffile.display()),
+                    format!("{file} ({name})을(를) {}에 등록했습니다", reffile.display()),
+                )
+            );
+        }),
+        Command::UnregisterSyntax(file) => syntaxref::unregister(&dir, file, lang).map(|()| {
+            println!(
+                "{}",
+                lang.pick(
+                    format!("Removed {file} from {}", reffile.display()),
+                    format!("{}에서 {file}을(를) 제거했습니다", reffile.display()),
+                )
+            );
+        }),
+        _ => {
+            list_syntax(&dir, &reffile, lang);
+            Ok(())
+        }
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("witmed: {e}");
+            1
+        }
+    }
+}
+
+fn describe(s: &witmed_core::syntax::Syntax) -> String {
+    let mut targets: Vec<String> = s.extensions.iter().map(|e| format!(".{e}")).collect();
+    targets.extend(s.filenames.iter().cloned());
+    format!("{} ({})", s.name, targets.join(" "))
+}
+
+fn list_syntax(dir: &Path, reffile: &Path, lang: Lang) {
+    println!("{}", lang.pick("Built-in syntaxes:", "기본 문법:"));
+    for s in witmed_core::syntax::SyntaxSet::builtin().iter() {
+        println!("  {}", describe(s));
+    }
+    println!();
+    println!("{}", lang.pick(format!("Registered in {}:", reffile.display()), format!("{}에 등록된 문법:", reffile.display())));
+    match syntaxref::load_registered(dir) {
+        Err(e) => println!("  {} {e}", lang.pick("ERROR", "오류")),
+        Ok(entries) if entries.is_empty() => println!("  {}", lang.pick("(none)", "(없음)")),
+        Ok(entries) => {
+            for e in entries {
+                match e.result {
+                    Ok(s) => println!("  {}  OK  {}", e.path, describe(&s)),
+                    Err(err) => println!("  {}  {}  {err}", e.path, lang.pick("ERROR", "오류")),
+                }
+            }
+        }
+    }
 }
 
 fn print_help(lang: Lang) {
     println!(
         "{}",
         lang.pick(
-            "Usage: witmed [--lang en|ko] [FILE]\n\n\
-             --lang en|ko   UI language (default: en; also set by WITMED_LANG)\n\
+            "Usage: witmed [--lang en|ko] [FILE]\n\
+             \x20      witmed --register-syntax FILE.xml | --unregister-syntax FILE.xml | --list-syntax\n\n\
+             --lang en|ko               UI language (default: en; also set by WITMED_LANG)\n\
+             --register-syntax FILE     check a syntax definition and record it in\n\
+             \x20                          ./wmed_syntaxref.xml (current directory)\n\
+             --unregister-syntax FILE   remove a definition from ./wmed_syntaxref.xml\n\
+             --list-syntax              show built-in and registered syntaxes\n\n\
              Quit with Q (shift-q) or Ctrl-Q.",
-            "사용법: witmed [--lang en|ko] [파일]\n\n\
-             --lang en|ko   화면 언어 (기본값: en, WITMED_LANG 환경 변수로도 설정)\n\
+            "사용법: witmed [--lang en|ko] [파일]\n\
+             \x20      witmed --register-syntax 파일.xml | --unregister-syntax 파일.xml | --list-syntax\n\n\
+             --lang en|ko               화면 언어 (기본값: en, WITMED_LANG 환경 변수로도 설정)\n\
+             --register-syntax 파일     문법 정의를 검사한 뒤 현재 디렉터리의\n\
+             \x20                          ./wmed_syntaxref.xml에 기록\n\
+             --unregister-syntax 파일   ./wmed_syntaxref.xml에서 정의를 제거\n\
+             --list-syntax              기본 문법과 등록된 문법 목록\n\n\
              종료는 Q (shift-q) 또는 Ctrl-Q.",
         )
     );
@@ -166,18 +266,31 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if args.help {
-        print_help(args.lang);
-        return;
+    match args.command {
+        Command::Edit => {}
+        Command::Help => return print_help(args.lang),
+        ref other => std::process::exit(syntax_command(other, args.lang)),
     }
-    let ed = match load(args.path, args.lang) {
+    let lang = args.lang;
+    let mut ed = match load(args.path, lang) {
         Ok(ed) => ed,
         Err(e) => {
             eprintln!("witmed: {e}");
             std::process::exit(1);
         }
     };
-    if let Err(e) = run(App::new(ed)) {
+    // Registered syntaxes come from ./wmed_syntaxref.xml in the start directory.
+    let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (syntaxes, problems) = syntaxref::load_all(&dir);
+    if let Some(first) = problems.first() {
+        let more = problems.len() - 1;
+        let extra = if more > 0 { lang.pick(format!(" (+{more} more)"), format!(" (외 {more}건)")) } else { String::new() };
+        ed.message = Some(lang.pick(
+            format!("Syntax file problem: {first}{extra}; see --list-syntax"),
+            format!("문법 파일 문제: {first}{extra} (--list-syntax로 확인)"),
+        ));
+    }
+    if let Err(e) = run(App::with_syntaxes(ed, syntaxes)) {
         eprintln!("witmed: {e}");
         std::process::exit(1);
     }

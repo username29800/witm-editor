@@ -9,6 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+use witmed_core::syntax::{Highlighter, Span, Syntax};
 use witmed_core::{BarAction, Editor, Mode, Phase, Pos, UiState};
 
 use crate::app::{App, BarPos, Hit};
@@ -30,6 +31,73 @@ fn swidth(s: &str) -> usize {
 
 fn window_style() -> Style {
     Style::default().bg(Color::Blue).fg(Color::White)
+}
+
+/// Default colours for the common class names; other classes stay plain
+/// unless the definition gives them a `<style>`.
+fn default_class_style(class: &str) -> Style {
+    let fg = |c| Style::default().fg(c);
+    match class {
+        "keyword" => fg(Color::LightMagenta),
+        "type" => fg(Color::LightCyan),
+        "string" => fg(Color::LightGreen),
+        "comment" => fg(Color::DarkGray),
+        "number" | "constant" => fg(Color::LightYellow),
+        "function" | "link" | "tag" => fg(Color::LightBlue),
+        "attribute" | "macro" | "preproc" => fg(Color::Cyan),
+        "property" => fg(Color::Yellow),
+        "heading" => fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        "emphasis" => Style::default().add_modifier(Modifier::BOLD),
+        _ => Style::default(),
+    }
+}
+
+fn parse_color(s: &str) -> Option<Color> {
+    let s = s.to_ascii_lowercase();
+    if let Some(hex) = s.strip_prefix('#').filter(|h| h.len() == 6) {
+        let v = u32::from_str_radix(hex, 16).ok()?;
+        return Some(Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8));
+    }
+    Some(match s.as_str() {
+        "black" => Color::Black,
+        "red" => Color::Red,
+        "green" => Color::Green,
+        "yellow" => Color::Yellow,
+        "blue" => Color::Blue,
+        "magenta" => Color::Magenta,
+        "cyan" => Color::Cyan,
+        "gray" => Color::Gray,
+        "darkgray" => Color::DarkGray,
+        "lightred" => Color::LightRed,
+        "lightgreen" => Color::LightGreen,
+        "lightyellow" => Color::LightYellow,
+        "lightblue" => Color::LightBlue,
+        "lightmagenta" => Color::LightMagenta,
+        "lightcyan" => Color::LightCyan,
+        "white" => Color::White,
+        _ => return None,
+    })
+}
+
+/// Style per class index of a syntax, with its `<style>` overrides applied.
+fn class_styles(syntax: &Syntax) -> Vec<Style> {
+    (0..syntax.classes().len())
+        .map(|i| {
+            let mut st = default_class_style(&syntax.classes()[i]);
+            if let Some(cs) = syntax.style(i) {
+                if let Some(c) = cs.color.as_deref().and_then(parse_color) {
+                    st = st.fg(c);
+                }
+                st = if cs.bold { st.add_modifier(Modifier::BOLD) } else { st.remove_modifier(Modifier::BOLD) };
+            }
+            st
+        })
+        .collect()
+}
+
+fn span_at(spans: &[Span], byte: usize) -> Option<&Span> {
+    let i = spans.partition_point(|s| s.end <= byte);
+    spans.get(i).filter(|s| s.start <= byte)
 }
 
 /// Visual rows `(start, end)` in grapheme indices for one line.
@@ -64,7 +132,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let cursor = {
         let buf = f.buffer_mut();
         scroll_to_cursor(app, doc.width as usize, doc.height as usize);
-        let doc_cursor = draw_doc(buf, doc, &app.ed, app.top, app.hcol);
+        app.refresh_syntax();
+        // Highlighting belongs to navigation mode (also under a window opened
+        // from it); delete/duplicate modes keep plain text so marks stand out.
+        let highlight = if app.ed.mode == Mode::Navigate { app.highlighter.as_mut() } else { None };
+        let doc_cursor = draw_doc(buf, doc, &app.ed, app.top, app.hcol, highlight);
         let overlay_cursor = draw_overlays(buf, doc, app, doc_cursor);
         draw_bar(buf, bar, app);
         draw_status(buf, status, app);
@@ -131,8 +203,16 @@ fn scroll_to_cursor(app: &mut App, width: usize, height: usize) {
     app.hcol = hcol;
 }
 
-fn draw_doc(buf: &mut Buffer, area: Rect, ed: &Editor, top: usize, hcol: usize) -> Option<(u16, u16)> {
+fn draw_doc(
+    buf: &mut Buffer,
+    area: Rect,
+    ed: &Editor,
+    top: usize,
+    hcol: usize,
+    mut highlight: Option<&mut Highlighter>,
+) -> Option<(u16, u16)> {
     let width = area.width as usize;
+    let styles = highlight.as_ref().map(|h| class_styles(&h.syntax)).unwrap_or_default();
     let targets: HashSet<Pos> = if ed.mode == Mode::Duplicate {
         ed.duplicate_targets().into_iter().collect()
     } else {
@@ -144,8 +224,12 @@ fn draw_doc(buf: &mut Buffer, area: Rect, ed: &Editor, top: usize, hcol: usize) 
     let mut y = area.y;
     let mut l = top;
     while l < ed.doc.line_count() && y < area.bottom() {
-        let gs: Vec<&str> = ed.doc.line(l).graphemes(true).collect();
+        let (offsets, gs): (Vec<usize>, Vec<&str>) = ed.doc.line(l).grapheme_indices(true).unzip();
         let rows = rows_for(&gs, width, ed.wrap, hcol);
+        let spans = match highlight.as_deref_mut() {
+            Some(h) => h.line(&ed.doc, ed.doc_version(), l),
+            None => Vec::new(),
+        };
         let base = if ed.mode == Mode::Delete && ed.delete_marks.contains(&l) {
             Style::default().bg(Color::Red).fg(Color::White)
         } else {
@@ -164,6 +248,9 @@ fn draw_doc(buf: &mut Buffer, area: Rect, ed: &Editor, top: usize, hcol: usize) 
                 }
                 let p = Pos::new(l, gi);
                 let mut st = base;
+                if let Some(sp) = span_at(&spans, offsets[gi]) {
+                    st = st.patch(styles[sp.class]);
+                }
                 if ed.search_highlight.is_some_and(|(a, b)| p >= a && p < b) {
                     st = found;
                 }
@@ -480,6 +567,9 @@ fn draw_status(buf: &mut Buffer, r: Rect, app: &App) {
     if ed.mode == Mode::Duplicate {
         left.push_str(&format!(" │ {} {}", l.pick("markers", "마커"), ed.duplicate_targets().len()));
     }
+    if let Some(h) = &app.highlighter {
+        left.push_str(&format!(" │ {}", h.syntax.name));
+    }
     if app.shift {
         left.push_str(" │ SHIFT");
     }
@@ -559,6 +649,55 @@ mod tests {
         a.key(Key::Char('b'));
         let s = screen(&mut a, 60, 14);
         assert!(s.contains("Characters to take"), "{s}");
+    }
+
+    fn frame(app: &mut App, w: u16, h: u16) -> Buffer {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    fn app_at(path: &str, text: &str) -> App {
+        App::new(Editor::new(Document::parse(text), Some(path.into()), Box::new(MemoryStorage::default())))
+    }
+
+    #[test]
+    fn highlights_in_navigation_mode_only() {
+        // Row 0 is the button bar; the document starts on row 1.
+        let mut a = app_at("main.rs", "fn main() { let s = \"hi\"; } // done\n");
+        let buf = frame(&mut a, 60, 8);
+        assert_eq!(buf[(0, 1)].fg, Color::LightMagenta, "fn is a keyword");
+        assert_eq!(buf[(20, 1)].fg, Color::LightGreen, "inside the string");
+        assert_eq!(buf[(30, 1)].fg, Color::DarkGray, "inside the comment");
+        assert!(screen(&mut a, 60, 8).contains("Rust"), "status shows the syntax");
+
+        a.key(Key::Char('d')); // delete mode: plain text
+        let buf = frame(&mut a, 60, 8);
+        assert_eq!(buf[(0, 1)].fg, Color::Reset);
+    }
+
+    #[test]
+    fn multiline_comment_and_unknown_files() {
+        let mut a = app_at("x.c", "/* a\nint b\n*/ int c;\n");
+        let buf = frame(&mut a, 60, 8);
+        assert_eq!(buf[(0, 2)].fg, Color::DarkGray, "second line is still a comment");
+        assert_eq!(buf[(3, 3)].fg, Color::LightCyan, "int after the comment is a type");
+
+        let mut a = app_at("notes.txt", "fn x\n");
+        let buf = frame(&mut a, 60, 8);
+        assert_eq!(buf[(0, 1)].fg, Color::Reset);
+        assert!(a.highlighter.is_none());
+    }
+
+    #[test]
+    fn style_overrides_and_colors() {
+        let syn = Syntax::from_xml(
+            r##"<syntax name="S" extensions="s"><style class="keyword" color="#102030"/><keywords class="keyword">k</keywords></syntax>"##,
+        )
+        .unwrap();
+        assert_eq!(class_styles(&syn)[0].fg, Some(Color::Rgb(0x10, 0x20, 0x30)));
+        assert_eq!(parse_color("LightRed"), Some(Color::LightRed));
+        assert_eq!(parse_color("pink"), None);
     }
 
     #[test]
