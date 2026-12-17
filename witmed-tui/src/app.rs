@@ -77,7 +77,14 @@ impl App {
             Some(Hit::Action { action: BarAction::Key(k), enabled: true }) => self.key(k),
             Some(Hit::Action { action: BarAction::ShiftLatch, .. }) => self.shift = !self.shift,
             Some(Hit::Action { action: BarAction::InputModeToggle, .. }) => {
-                self.ed.message = Some("텍스트 필드 모드는 GUI/웹 환경에서만 지원됩니다".into());
+                let lang = self.ed.lang;
+                self.ed.message = Some(
+                    lang.pick(
+                        "Text-field mode needs a GUI or web frontend",
+                        "텍스트 필드 모드는 GUI/웹 환경에서만 지원됩니다",
+                    )
+                    .into(),
+                );
             }
             Some(Hit::PrevPage) => self.bar_page = self.bar_page.saturating_sub(1),
             Some(Hit::NextPage) => self.bar_page += 1,

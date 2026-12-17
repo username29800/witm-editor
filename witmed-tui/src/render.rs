@@ -291,11 +291,12 @@ fn draw_overlays(buf: &mut Buffer, area: Rect, app: &mut App, doc_cursor: Option
     let ed = &app.ed;
     let w = ed.window.as_ref().expect("visible window");
     draw_box(buf, rect, window_style(), border);
+    let l = ed.lang;
     let title = match (w.phase, w.from_duplicate) {
-        (Phase::Active, false) => " 창 · 입력 ",
-        (Phase::Active, true) => " 창 · 입력 [복제] ",
-        (_, false) => " 창 · 대기 ",
-        (_, true) => " 창 · 대기 [복제] ",
+        (Phase::Active, false) => l.pick(" window · input ", " 창 · 입력 "),
+        (Phase::Active, true) => l.pick(" window · input [dup] ", " 창 · 입력 [복제] "),
+        (_, false) => l.pick(" window · waiting ", " 창 · 대기 "),
+        (_, true) => l.pick(" window · waiting [dup] ", " 창 · 대기 [복제] "),
     };
     buf.set_stringn(rect.x + 1, rect.y, title, inner.width as usize, border);
     let esc = format!(" esc:{} ", ed.config.escape);
@@ -307,7 +308,8 @@ fn draw_overlays(buf: &mut Buffer, area: Rect, app: &mut App, doc_cursor: Option
     let mut cursor = None;
     if let Some(sel) = ed.snippet_menu {
         if ed.snippets.is_empty() {
-            buf.set_stringn(inner.x, inner.y, "(스니펫 없음)", inner.width as usize, window_style());
+            let empty = l.pick("(no snippets)", "(스니펫 없음)");
+            buf.set_stringn(inner.x, inner.y, empty, inner.width as usize, window_style());
         }
         let first = sel.saturating_sub(inner.height as usize - 1);
         for (row, (name, body)) in ed.snippets.iter().enumerate().skip(first).take(inner.height as usize) {
@@ -452,21 +454,22 @@ fn draw_bar(buf: &mut Buffer, r: Rect, app: &mut App) {
 fn draw_status(buf: &mut Buffer, r: Rect, app: &App) {
     let ed = &app.ed;
     let st = Style::default().add_modifier(Modifier::REVERSED);
+    let l = ed.lang;
     let mode = match ed.ui_state() {
-        UiState::Navigate => "탐색",
-        UiState::Delete => "삭제",
-        UiState::Duplicate => "복제",
-        UiState::WindowActive => "창:입력",
-        UiState::WindowWaiting => "창:대기",
-        UiState::WindowSearching => "창:검색",
-        UiState::Prompt => "입력창",
-        UiState::SnippetMenu => "스니펫",
+        UiState::Navigate => l.pick("NAVIGATE", "탐색"),
+        UiState::Delete => l.pick("DELETE", "삭제"),
+        UiState::Duplicate => l.pick("DUPLICATE", "복제"),
+        UiState::WindowActive => l.pick("WINDOW:INPUT", "창:입력"),
+        UiState::WindowWaiting => l.pick("WINDOW:WAITING", "창:대기"),
+        UiState::WindowSearching => l.pick("WINDOW:SEARCH", "창:검색"),
+        UiState::Prompt => l.pick("PROMPT", "입력창"),
+        UiState::SnippetMenu => l.pick("SNIPPETS", "스니펫"),
     };
     let name = ed
         .path
         .as_deref()
         .map(|p| std::path::Path::new(p).file_name().map_or(p.to_owned(), |n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "[새 문서]".into());
+        .unwrap_or_else(|| l.pick("[scratch]", "[새 문서]").into());
     let mut left = format!(
         " {mode} │ {name}{} │ {}:{} │ {}",
         if ed.dirty { " [+]" } else { "" },
@@ -475,12 +478,12 @@ fn draw_status(buf: &mut Buffer, r: Rect, app: &App) {
         if ed.wrap { "wrap" } else { "nowrap" },
     );
     if ed.mode == Mode::Duplicate {
-        left.push_str(&format!(" │ 마커 {}", ed.duplicate_targets().len()));
+        left.push_str(&format!(" │ {} {}", l.pick("markers", "마커"), ed.duplicate_targets().len()));
     }
     if app.shift {
         left.push_str(" │ SHIFT");
     }
-    let msg = ed.message.clone().unwrap_or_else(|| "Ctrl-Q 종료".into());
+    let msg = ed.message.clone().unwrap_or_else(|| l.pick("Q: quit", "Q: 종료").into());
     let line = format!("{left} │ {msg}");
     buf.set_string(r.x, r.y, " ".repeat(r.width as usize), st);
     buf.set_stringn(r.x, r.y, &line, r.width as usize, st);
@@ -522,8 +525,19 @@ mod tests {
         let mut a = app("hello 한글\nworld\n");
         let s = screen(&mut a, 60, 10);
         assert!(s.contains("hello"));
-        assert!(s.contains("탐색"));
+        assert!(s.contains("NAVIGATE"), "English is the default: {s}");
         assert!(s.contains(" w "));
+    }
+
+    #[test]
+    fn renders_in_korean() {
+        let mut a = app("hello\n");
+        a.ed.lang = witmed_core::Lang::Ko;
+        let s = screen(&mut a, 60, 10);
+        assert!(s.contains("탐색"), "{s}");
+        a.key(Key::Char('w'));
+        let s = screen(&mut a, 60, 10);
+        assert!(s.contains("창 · 입력"), "{s}");
     }
 
     #[test]
@@ -535,7 +549,7 @@ mod tests {
         }
         for _ in 0..4 {
             let s = screen(&mut a, 60, 14);
-            assert!(s.contains("창 · 입력"), "{s}");
+            assert!(s.contains("window · input"), "{s}");
             assert!(s.contains("abc"));
             a.bar_pos = a.bar_pos.next();
         }
@@ -544,7 +558,7 @@ mod tests {
         a.key(Key::Enter);
         a.key(Key::Char('b'));
         let s = screen(&mut a, 60, 14);
-        assert!(s.contains("가져올 글자 수"), "{s}");
+        assert!(s.contains("Characters to take"), "{s}");
     }
 
     #[test]

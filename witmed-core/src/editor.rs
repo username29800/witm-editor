@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 
+use crate::i18n::Lang;
 use crate::buffer::{Document, Edit, History, Pos, Transaction};
 use crate::text::{gbyte, glen, is_ws, word_spans, words};
 
@@ -291,7 +292,7 @@ pub struct MemoryStorage(pub Rc<RefCell<MemoryData>>);
 
 impl Storage for MemoryStorage {
     fn read_file(&mut self, path: &str) -> Result<String, String> {
-        self.0.borrow().files.get(path).cloned().ok_or_else(|| "파일이 없습니다".into())
+        self.0.borrow().files.get(path).cloned().ok_or_else(|| "file not found".into())
     }
     fn write_file(&mut self, path: &str, contents: &str) -> Result<(), String> {
         self.0.borrow_mut().files.insert(path.into(), contents.into());
@@ -327,6 +328,8 @@ pub struct Editor {
     pub search_highlight: Option<(Pos, Pos)>,
     pub snippets: BTreeMap<String, String>,
     pub quit: bool,
+    /// UI language for messages and labels.
+    pub lang: Lang,
     /// Key that must be pressed again to discard unsaved changes.
     armed: Option<Key>,
     prev_armed: Option<Key>,
@@ -371,6 +374,7 @@ impl Editor {
             search_highlight: None,
             snippets,
             quit: false,
+            lang: Lang::default(),
             armed: None,
             prev_armed: None,
             goal_col: None,
@@ -408,7 +412,7 @@ impl Editor {
         self.prev_armed = self.armed.take();
         self.message = None;
         if key == Key::Ctrl('q') {
-            if self.guard_discard(key, "종료") {
+            if self.guard_discard(key, "quit", "종료") {
                 self.quit = true;
             }
             return;
@@ -530,7 +534,7 @@ impl Editor {
                 self.cursor = self.clamp(p);
                 self.dirty = true;
             }
-            None => self.message = Some("되돌릴 작업이 없습니다".into()),
+            None => self.message = Some(self.lang.pick("Nothing to undo", "되돌릴 작업이 없습니다").into()),
         }
     }
 
@@ -540,7 +544,7 @@ impl Editor {
                 self.cursor = self.clamp(p);
                 self.dirty = true;
             }
-            None => self.message = Some("다시 실행할 작업이 없습니다".into()),
+            None => self.message = Some(self.lang.pick("Nothing to redo", "다시 실행할 작업이 없습니다").into()),
         }
     }
 
@@ -553,9 +557,9 @@ impl Editor {
         match key {
             Key::Char('e') => {
                 self.wrap = !self.wrap;
-                self.message = Some(format!("줄바꿈 {}", if self.wrap { "켬" } else { "끔" }));
+                self.message = Some(self.lang.pick(if self.wrap { "Line wrap on" } else { "Line wrap off" }, if self.wrap { "줄바꿈 켬" } else { "줄바꿈 끔" }).into());
             }
-            Key::Char('r') => self.open_prompt(PromptKind::Repeat, "반복 횟수", ""),
+            Key::Char('r') => self.open_prompt(PromptKind::Repeat, self.lang.pick("Repeat count", "반복 횟수"), ""),
             Key::Char('u') => self.undo(),
             Key::Char('U') => self.redo(),
             Key::Char('O' | 'N' | 'Q') => self.file_command(key),
@@ -585,7 +589,7 @@ impl Editor {
             }
             Key::Enter => {
                 if self.delete_marks.is_empty() {
-                    self.message = Some("표시된 줄이 없습니다".into());
+                    self.message = Some(self.lang.pick("No lines are marked", "표시된 줄이 없습니다").into());
                     return;
                 }
                 self.begin();
@@ -622,7 +626,7 @@ impl Editor {
             Key::Char('d') => self.dup.dst = Some(self.cursor.line),
             Key::Char('w') => {
                 if self.duplicate_targets().is_empty() {
-                    self.message = Some("마커가 없어 창 모드로 진입할 수 없습니다".into());
+                    self.message = Some(self.lang.pick("Place a marker before opening a window", "마커가 없어 창 모드로 진입할 수 없습니다").into());
                 } else {
                     self.open_window(true);
                 }
@@ -802,14 +806,14 @@ impl Editor {
             }
             Key::Char('f') => {
                 if from_dup {
-                    self.message = Some("복제 모드 창에서는 검색을 쓸 수 없습니다".into());
+                    self.message = Some(self.lang.pick("Search is not available in a duplicate-mode window", "복제 모드 창에서는 검색을 쓸 수 없습니다").into());
                 } else {
                     self.win().phase = Phase::Searching;
                     self.search_next();
                 }
             }
             Key::Char('r') => self.take_line(from_dup),
-            Key::Char('b') => self.open_prompt(PromptKind::TakeChars, "가져올 글자 수 K", ""),
+            Key::Char('b') => self.open_prompt(PromptKind::TakeChars, self.lang.pick("Characters to take (K)", "가져올 글자 수 K"), ""),
             Key::Char('d') => {
                 if from_dup {
                     for l in self.target_lines_desc() {
@@ -822,13 +826,13 @@ impl Editor {
                 }
                 self.finish_window();
             }
-            Key::Char('s') => self.open_prompt(PromptKind::SnippetSave, "스니펫 이름 (저장)", ""),
-            Key::Char('l') => self.open_prompt(PromptKind::SnippetLoad, "스니펫 이름 (대체)", ""),
-            Key::Char('p') => self.open_prompt(PromptKind::SnippetAppend, "스니펫 이름 (덧붙임)", ""),
+            Key::Char('s') => self.open_prompt(PromptKind::SnippetSave, self.lang.pick("Snippet name (save)", "스니펫 이름 (저장)"), ""),
+            Key::Char('l') => self.open_prompt(PromptKind::SnippetLoad, self.lang.pick("Snippet name (replace)", "스니펫 이름 (대체)"), ""),
+            Key::Char('p') => self.open_prompt(PromptKind::SnippetAppend, self.lang.pick("Snippet name (append)", "스니펫 이름 (덧붙임)"), ""),
             Key::Char('e') => self.win().phase = Phase::Active,
             Key::Char('c') => {
                 let size = format!("{}x{}", self.config.width, self.config.height);
-                self.open_prompt(PromptKind::WindowSize, "창 크기 (가로x세로)", &size);
+                self.open_prompt(PromptKind::WindowSize, self.lang.pick("Window size (WxH)", "창 크기 (가로x세로)"), &size);
             }
             Key::Char('D') => self.snippet_menu = Some(0),
             Key::Char('O' | 'N' | 'Q') => self.file_command(key),
@@ -839,7 +843,7 @@ impl Editor {
                     .and_then(|p| Path::new(p).file_name())
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.open_prompt(PromptKind::SaveName, "파일 이름", &name);
+                self.open_prompt(PromptKind::SaveName, self.lang.pick("File name", "파일 이름"), &name);
             }
             _ => {}
         }
@@ -942,7 +946,7 @@ impl Editor {
             (pattern, w.search.clone())
         };
         if pattern.is_empty() {
-            self.message = Some("창에 검색할 단어가 없습니다".into());
+            self.message = Some(self.lang.pick("The window has no words to search for", "창에 검색할 단어가 없습니다").into());
             return;
         }
         let found = match state {
@@ -962,10 +966,10 @@ impl Editor {
             Some((matched, phrase_start, start, end)) => {
                 self.cursor = start;
                 self.search_highlight = Some((phrase_start, end));
-                self.message = Some(format!("일치 {matched}/{} 단어", pattern.len()));
+                self.message = Some(self.lang.pick(format!("Matched {matched}/{} words", pattern.len()), format!("일치 {matched}/{} 단어", pattern.len())));
                 self.win().search = Some(SearchState { matched, phrase_start, start, end });
             }
-            None => self.message = Some("더 찾을 수 없습니다 (처음으로 돌아가지 않음)".into()),
+            None => self.message = Some(self.lang.pick("No more matches (search does not wrap)", "더 찾을 수 없습니다 (처음으로 돌아가지 않음)").into()),
         }
     }
 
@@ -998,8 +1002,8 @@ impl Editor {
             PromptKind::Repeat => {
                 let n = if s.is_empty() { Some(1) } else { s.parse::<usize>().ok() };
                 match (n, self.last_motion) {
-                    (None, _) => self.message = Some("횟수는 숫자여야 합니다".into()),
-                    (_, None) => self.message = Some("반복할 내비게이션 동작이 없습니다".into()),
+                    (None, _) => self.message = Some(self.lang.pick("The count must be a number", "횟수는 숫자여야 합니다").into()),
+                    (_, None) => self.message = Some(self.lang.pick("No navigation to repeat yet", "반복할 내비게이션 동작이 없습니다").into()),
                     (Some(n), Some(m)) => {
                         for _ in 0..n.min(MAX_REPEAT) {
                             let before = self.cursor;
@@ -1013,16 +1017,16 @@ impl Editor {
             }
             PromptKind::TakeChars => match s.parse::<usize>() {
                 Ok(k) if k > 0 => self.take_chars(k),
-                _ => self.message = Some("K는 1 이상의 숫자여야 합니다".into()),
+                _ => self.message = Some(self.lang.pick("K must be a number of at least 1", "K는 1 이상의 숫자여야 합니다").into()),
             },
             PromptKind::SnippetSave => {
                 if s.is_empty() {
-                    self.message = Some("이름이 비어 있습니다".into());
+                    self.message = Some(self.lang.pick("The name is empty", "이름이 비어 있습니다").into());
                     return;
                 }
                 let text = self.win().text();
                 self.snippets.insert(s.clone(), text);
-                self.persist_snippets(format!("스니펫 '{s}' 저장됨"));
+                self.persist_snippets(self.lang.pick(format!("Snippet '{s}' saved"), format!("스니펫 '{s}' 저장됨")));
             }
             PromptKind::SnippetLoad | PromptKind::SnippetAppend => match self.snippets.get(&s).cloned() {
                 Some(text) => {
@@ -1033,11 +1037,11 @@ impl Editor {
                         w.append_lines(&text);
                     }
                 }
-                None => self.message = Some(format!("스니펫 '{s}'이(가) 없습니다")),
+                None => self.message = Some(self.lang.pick(format!("No snippet named '{s}'"), format!("스니펫 '{s}'이(가) 없습니다"))),
             },
             PromptKind::SaveName => {
                 if s.is_empty() {
-                    self.message = Some("파일 이름이 비어 있습니다".into());
+                    self.message = Some(self.lang.pick("The file name is empty", "파일 이름이 비어 있습니다").into());
                     return;
                 }
                 let current = self.path.clone();
@@ -1054,7 +1058,7 @@ impl Editor {
                             .map(|d| d.to_string_lossy().into_owned())
                             .filter(|d| !d.is_empty())
                             .unwrap_or_else(|| ".".into());
-                        self.open_prompt(PromptKind::SaveDir { name: s }, "저장할 경로 (디렉터리)", &dir);
+                        self.open_prompt(PromptKind::SaveDir { name: s }, self.lang.pick("Directory to save in", "저장할 경로 (디렉터리)"), &dir);
                     }
                 }
             }
@@ -1072,27 +1076,27 @@ impl Editor {
                         self.config.width = w;
                         self.config.height = h;
                         let esc = self.config.escape.clone();
-                        self.open_prompt(PromptKind::WindowEscape, "이스케이프 패턴", &esc);
+                        self.open_prompt(PromptKind::WindowEscape, self.lang.pick("Escape pattern", "이스케이프 패턴"), &esc);
                     }
-                    _ => self.message = Some("형식: 가로x세로 (예: 40x8)".into()),
+                    _ => self.message = Some(self.lang.pick("Format: WxH (e.g. 40x8)", "형식: 가로x세로 (예: 40x8)").into()),
                 }
             }
             PromptKind::OpenPath => {
                 if s.is_empty() {
-                    self.message = Some("경로가 비어 있습니다".into());
+                    self.message = Some(self.lang.pick("The path is empty", "경로가 비어 있습니다").into());
                     return;
                 }
                 match self.storage.read_file(&s) {
                     Ok(text) => {
                         self.load_document(Document::parse(&text), Some(s.clone()));
-                        self.message = Some(format!("열림: {s}"));
+                        self.message = Some(self.lang.pick(format!("Opened {s}"), format!("열림: {s}")));
                     }
-                    Err(e) => self.message = Some(format!("열기 실패: {s}: {e}")),
+                    Err(e) => self.message = Some(self.lang.pick(format!("Could not open {s}: {e}"), format!("열기 실패: {s}: {e}"))),
                 }
             }
             PromptKind::WindowEscape => {
                 if raw.is_empty() {
-                    self.message = Some("이스케이프 패턴은 비어 있을 수 없습니다".into());
+                    self.message = Some(self.lang.pick("The escape pattern cannot be empty", "이스케이프 패턴은 비어 있을 수 없습니다").into());
                 } else {
                     self.config.escape = raw;
                 }
@@ -1102,24 +1106,27 @@ impl Editor {
 
     /// True when it is fine to drop unsaved changes now; otherwise arms `key`
     /// so that pressing it once more goes ahead.
-    fn guard_discard(&mut self, key: Key, what: &str) -> bool {
+    fn guard_discard(&mut self, key: Key, what_en: &str, what_ko: &str) -> bool {
         if !self.dirty || self.prev_armed == Some(key) {
             return true;
         }
         self.armed = Some(key);
-        self.message = Some(format!("저장하지 않은 변경이 있습니다. {what}하려면 한 번 더 누르세요"));
+        self.message = Some(self.lang.pick(
+            format!("Unsaved changes. Press again to {what_en}."),
+            format!("저장하지 않은 변경이 있습니다. {what_ko}하려면 한 번 더 누르세요"),
+        ));
         false
     }
 
     /// shift-o (open), shift-n (new scratch buffer), shift-q (quit).
     fn file_command(&mut self, key: Key) {
         match key {
-            Key::Char('Q') if self.guard_discard(key, "종료") => self.quit = true,
-            Key::Char('N') if self.guard_discard(key, "새 파일을 시작") => {
+            Key::Char('Q') if self.guard_discard(key, "quit", "종료") => self.quit = true,
+            Key::Char('N') if self.guard_discard(key, "start a new file", "새 파일을 시작") => {
                 self.load_document(Document::default(), None);
-                self.message = Some("새 스크래치 버퍼".into());
+                self.message = Some(self.lang.pick("New scratch buffer", "새 스크래치 버퍼").into());
             }
-            Key::Char('O') if self.guard_discard(key, "다른 파일을 열") => {
+            Key::Char('O') if self.guard_discard(key, "open another file", "다른 파일을 열") => {
                 let dir = self
                     .path
                     .as_deref()
@@ -1128,7 +1135,7 @@ impl Editor {
                     .filter(|d| !d.is_empty())
                     .map(|d| format!("{d}{}", std::path::MAIN_SEPARATOR))
                     .unwrap_or_default();
-                self.open_prompt(PromptKind::OpenPath, "열 파일 경로", &dir);
+                self.open_prompt(PromptKind::OpenPath, self.lang.pick("File path to open", "열 파일 경로"), &dir);
             }
             _ => {}
         }
@@ -1155,7 +1162,7 @@ impl Editor {
     fn persist_snippets(&mut self, ok: String) {
         self.message = Some(match self.storage.save_snippets(&self.snippets) {
             Ok(()) => ok,
-            Err(e) => format!("스니펫 저장 실패: {e}"),
+            Err(e) => self.lang.pick(format!("Could not save snippets: {e}"), format!("스니펫 저장 실패: {e}")),
         });
     }
 
@@ -1163,11 +1170,11 @@ impl Editor {
         let contents = self.doc.serialize();
         match self.storage.write_file(&path, &contents) {
             Ok(()) => {
-                self.message = Some(format!("저장됨: {path}"));
+                self.message = Some(self.lang.pick(format!("Saved {path}"), format!("저장됨: {path}")));
                 self.path = Some(path);
                 self.dirty = false;
             }
-            Err(e) => self.message = Some(format!("저장 실패: {e}")),
+            Err(e) => self.message = Some(self.lang.pick(format!("Could not save: {e}"), format!("저장 실패: {e}"))),
         }
     }
 
@@ -1181,7 +1188,7 @@ impl Editor {
                 if let Some(name) = self.snippets.keys().nth(sel).cloned() {
                     self.snippets.remove(&name);
                     self.snippet_menu = Some(sel.min(self.snippets.len().saturating_sub(1)));
-                    self.persist_snippets(format!("스니펫 '{name}' 삭제됨"));
+                    self.persist_snippets(self.lang.pick(format!("Snippet '{name}' deleted"), format!("스니펫 '{name}' 삭제됨")));
                 }
             }
             Key::Char('q') | Key::Esc => self.snippet_menu = None,
@@ -1243,7 +1250,7 @@ impl Editor {
             }
             UiState::WindowSearching => vec![k("f", Key::Char('f')), k("shift-f", Key::Char('F'))],
             UiState::WindowActive | UiState::Prompt => vec![
-                BarItem { label: "키코드/텍스트필드", action: BarAction::InputModeToggle, enabled: false },
+                BarItem { label: self.lang.pick("key/text", "키코드/텍스트필드"), action: BarAction::InputModeToggle, enabled: false },
                 k("tab", Key::Tab),
                 k("enter", Key::Enter),
                 k("mod-enter", Key::ForceNewline),
@@ -1276,7 +1283,7 @@ impl Editor {
             UiState::SnippetMenu => vec![
                 k("j", Key::Char('j')),
                 k("k", Key::Char('k')),
-                k("x 삭제", Key::Char('x')),
+                k(self.lang.pick("x delete", "x 삭제"), Key::Char('x')),
                 k("q", Key::Char('q')),
             ],
         };

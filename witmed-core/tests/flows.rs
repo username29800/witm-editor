@@ -1,4 +1,4 @@
-use witmed_core::{Document, Editor, Key, MemoryStorage, Pos, UiState};
+use witmed_core::{Document, Editor, Key, Lang, MemoryStorage, Pos, UiState};
 
 fn editor(text: &str) -> (Editor, MemoryStorage) {
     let storage = MemoryStorage::default();
@@ -260,8 +260,21 @@ fn open_file_by_path() {
     keys(&mut ed, "O");
     ed.prompt.as_mut().unwrap().input.clear();
     line(&mut ed, "missing.txt");
-    assert!(ed.message.as_deref().unwrap().contains("열기 실패"));
+    assert!(ed.message.as_deref().unwrap().contains("Could not open"));
     assert_eq!(lines(&ed), ["one", "two"]);
+}
+
+#[test]
+fn messages_follow_language() {
+    let (mut ed, _) = editor("a\n");
+    assert_eq!(ed.lang, Lang::En);
+    keys(&mut ed, "u");
+    assert_eq!(ed.message.as_deref(), Some("Nothing to undo"));
+    ed.lang = Lang::Ko;
+    keys(&mut ed, "u");
+    assert_eq!(ed.message.as_deref(), Some("되돌릴 작업이 없습니다"));
+    keys(&mut ed, "r");
+    assert_eq!(ed.prompt.as_ref().unwrap().label, "반복 횟수");
 }
 
 #[test]

@@ -1,73 +1,85 @@
-# witmed — windowed-input text mode editor (프로토타입)
+# witmed — windowed-input text mode editor (prototype)
 
-창 모드 편집을 중심으로 한 모달 라인 에디터의 Rust 프로토타입입니다.
-Windows와 Unix 계열(Linux, macOS, POSIX) 터미널을 지원합니다.
+A Rust prototype of a modal line editor built around windowed editing.
+It runs in terminals on Windows and Unix-like systems (Linux, macOS, POSIX).
 
-## 빌드·실행
+## Build and run
 
 ```powershell
-cargo run --release -p witmed-tui -- 파일.txt
+cargo run --release -p witmed-tui -- file.txt
 ```
 
 ```powershell
 cargo test --workspace
 ```
 
-- 파일 열기 / 새 파일 / 종료: `O` / `N` / `Q` (shift-o/n/q). 탐색 모드와 창 대기 상태에서 쓸 수 있고, `Ctrl-Q`도 종료입니다.
-  저장하지 않은 변경이 있으면 같은 키를 한 번 더 눌러야 진행합니다.
-- 파일 저장: 창 모드 대기 상태에서 `S` (shift-s)
+- Open / new file / quit: `O` / `N` / `Q` (shift-o/n/q), in navigation mode and in the window waiting state. `Ctrl-Q` also quits.
+  With unsaved changes, press the same key a second time to go ahead.
+- Save: `S` (shift-s) in the window waiting state.
 
-## 구조
+## Language
 
-| 크레이트 | 역할 |
+The UI is in English by default. Korean is also available:
+
+```powershell
+cargo run --release -p witmed-tui -- --lang ko file.txt
+```
+
+`--lang en|ko` picks the language for one run. The `WITMED_LANG` environment variable (`en` or `ko`, locale forms like `ko_KR.UTF-8` also work) sets it for every run; `--lang` wins over it.
+
+## Layout
+
+| Crate | Role |
 |---|---|
-| `witmed-core` | 버퍼, 분기 없는 diff 스택(undo/redo), 모드 상태 머신, 연쇄 검색, 자동완성, 스니펫. 터미널·파일 시스템 의존성 없음 (`wasm32-unknown-unknown` 빌드 가능) |
-| `witmed-tui` | crossterm + ratatui 터미널 프론트엔드. 키 정규화, 버튼 바(마우스), 원자적 파일 저장, 스니펫 JSON 저장 |
+| `witmed-core` | Buffer, branchless diff stack (undo/redo), mode state machine, chained search, completion, snippets, UI language. No terminal or file-system code (builds for `wasm32-unknown-unknown`) |
+| `witmed-tui` | crossterm + ratatui terminal frontend: key mapping, button bar (mouse), atomic file saves, JSON snippet store, `--lang` option |
 
-파일 I/O와 스니펫 저장은 `Storage` trait 뒤에 있어, 나중에 GUI/웹 프론트엔드가 같은 코어를 쓸 수 있습니다.
+File I/O and snippet storage sit behind the `Storage` trait, so a GUI or web frontend can reuse the same core later.
 
-## 키 요약
+## Keys
 
-| 상태 | 키 |
+| State | Keys |
 |---|---|
-| 탐색 | `hjkl0-`/방향키 이동, `w` 창, `d` 삭제 모드, `m` 복제 모드, `e` 줄바꿈 토글, `r` 이동 반복, `u`/`U` undo/redo, `O` 열기, `N` 새 파일, `Q` 종료 |
-| 창 입력 | 자유 입력, `Ctrl-p/n/f/b/a/e`, 빈 줄에 `.` + Enter → 대기, Enter/Tab 후보 선택, Backspace 후보 확정, mod-Enter 강제 줄바꿈 |
-| 창 대기 | `i a f r b d s l p e c`, `D`(스니펫 메뉴), `S`(저장), `Q`/`N`/`O`(종료·새 파일·열기) |
-| 연쇄 검색 | `f` 다음, `F`/Esc 창 복귀, `hjkl0-` |
-| 삭제 모드 | `x`/`d` 마킹, Enter 삭제, `q` 취소 |
-| 복제 모드 | `r` 커서 마커 토글, `s`/`d` 범위, `w` 창, `q` 종료 |
+| Navigate | `hjkl0-`/arrows move, `w` window, `d` delete mode, `m` duplicate mode, `e` toggle wrap, `r` repeat last move, `u`/`U` undo/redo, `O` open, `N` new file, `Q` quit |
+| Window input | free typing, `Ctrl-p/n/f/b/a/e`, `.` + Enter on an empty line → waiting, Enter/Tab pick a suggestion, Backspace accepts it, mod-Enter forces a newline |
+| Window waiting | `i a f r b d s l p e c`, `D` (snippet menu), `S` (save), `Q`/`N`/`O` (quit, new file, open) |
+| Chained search | `f` next, `F`/Esc back to the window, `hjkl0-` |
+| Delete mode | `x`/`d` mark, Enter delete, `q` cancel |
+| Duplicate mode | `r` toggle cursor marker, `s`/`d` range, `w` window, `q` leave |
 
-강제 줄바꿈(mod-Enter)은 터미널에 따라 들어오는 조합이 다릅니다.
-Windows는 Shift/Ctrl+Enter, 일반 Unix 터미널은 Alt+Enter 또는 Ctrl+J를 쓰고, 버튼 바의 `mod-enter` 버튼은 어디서나 동작합니다.
+Which key combination arrives as mod-Enter depends on the terminal:
+Shift/Ctrl+Enter on Windows, Alt+Enter or Ctrl+J in ordinary Unix terminals. The bar's `mod-enter` button works everywhere.
 
-## 명세에 없어 프로토타입에서 정한 사항
+## Decisions for points the spec leaves open
 
-| 항목 | 결정 |
+| Point | Decision |
 |---|---|
-| 이스케이프와 자동완성 충돌 | 줄이 이스케이프 패턴과 같고 후보를 아직 선택하지 않았으면 Enter는 이스케이프로 처리 |
-| undo 단위 | 창 세션 하나(`w`부터 `i`/`a`/`d`까지), 삭제 모드 Enter 한 번 |
-| 기본 창 | 40×8, 이스케이프 패턴 `.` |
-| 길이 단위 (`b`의 K, 커서) | 그래핌 클러스터 |
-| 동작 후 커서 | `i`: 삽입 텍스트 끝, `a`: 추가한 텍스트 끝(줄 범위로 제한), 줄 삭제: 같은 줄 번호 |
-| `r` / `b`로 가져온 내용 | `r`은 창에 새 줄로, `b`는 창 마지막 줄 끝에 이어 붙임 |
-| `d`의 "빈 줄" | `d`를 누른 시점에 커서 줄이 비어 있으면 삭제 |
-| `r` 반복 기록 | 모든 모드의 마지막 `hjkl0-`/방향키 이동 하나. 더 움직일 수 없으면 멈춤 |
-| 연쇄 검색 | 단어 완전 일치, 커서 바로 뒤부터, 처음으로 돌아가지 않음 |
-| 복제 모드 대상 중복 | 위치가 같으면 한 번. 줄 단위 명령(`a`, `r`, 줄 삭제)은 줄마다 한 번. `b`의 겹친 범위는 합쳐서 한 번 |
-| 복제 모드 창의 `f` | 비활성 (커서가 마커에 영향을 주지 않으므로) |
-| 마커와 삽입 | 마커는 삽입된 텍스트의 왼쪽에 붙음(범위 마커가 줄 맨 앞에 남도록) |
-| 창 입력 중 Esc | 후보 목록이 있으면 닫고, 없으면 줄을 지우지 않고 대기 상태로 |
-| Shift 토글 | 버튼 바 클릭과 키 입력 모두 다음 1회에 적용 |
-| 텍스트 필드 모드 | 터미널에서는 버튼을 비활성으로 표시 |
-| 탭 문자 | 4칸으로 표시 |
-| 종료·새 파일·열기와 미저장 변경 | 저장하지 않은 변경이 있으면 같은 키를 바로 한 번 더 눌러야 진행 (다른 키를 누르면 취소) |
-| 대기 상태 버튼 바의 `q`/`n`/`o` | 이 상태에서는 shift 형태만 의미가 있으므로, 버튼은 곧바로 `Q`/`N`/`O`를 보냄. 키보드의 소문자 `q`/`n`/`o`는 실수로 종료하지 않도록 대기 상태에서 아무 동작도 하지 않음 |
-| 파일 열기 | 입력 창에 현재 파일의 디렉터리를 미리 채움. 없는 파일은 열지 않고 오류를 표시 (새 파일은 `N` 후 `S`로 저장) |
-| 새 파일(`N`) / 열기(`O`) | 커서·undo 기록·마커·창을 모두 초기화. 자동완성의 세션 단어 기록은 유지 |
-| `Ctrl-Q` | 명세의 `Q`와 같은 종료 (기존 단축키 유지) |
+| Escape pattern vs. completion | If the line equals the escape pattern and no suggestion is selected yet, Enter leaves input |
+| Undo step | One window session (from `w` to `i`/`a`/`d`), or one Enter in delete mode |
+| Default window | 40×8, escape pattern `.` |
+| Length unit (`b`'s K, cursor) | Grapheme clusters |
+| Cursor after an edit | `i`: end of the inserted text; `a`: end of the appended text (kept within the line); line deletion: same line number |
+| Where `r` / `b` put text | `r` adds a new window line; `b` appends to the window's last line |
+| "Empty line" for `d` | The cursor line is empty when `d` is pressed |
+| What `r` repeats | The last `hjkl0-`/arrow move from any mode; stops early when the cursor can't move further |
+| Chained search | Whole-word match, starting just after the cursor, no wrap-around |
+| Duplicate-mode targets sharing a line | One edit per position; line commands (`a`, `r`, line deletion) once per line; overlapping `b` ranges merged |
+| `f` in a duplicate-mode window | Disabled (the cursor doesn't affect markers) |
+| Markers and insertion | Markers stay left of inserted text (so range markers stay at line start) |
+| Esc while typing in a window | Closes the suggestion list if open, otherwise goes to waiting without deleting a line |
+| Shift toggle | Applies to the next input, whether a bar click or a key press |
+| Text-field mode | Shown disabled in the terminal |
+| Tabs | Shown 4 columns wide |
+| Quit / new / open with unsaved changes | The same key must be pressed again right away (any other key cancels) |
+| `q`/`n`/`o` buttons in the waiting bar | Only the shifted forms are bound there, so the buttons send `Q`/`N`/`O` directly. Plain `q`/`n`/`o` keys do nothing there, so you can't quit by accident |
+| Open file | The prompt is pre-filled with the current file's folder. A missing file is not opened; an error is shown (for a new file, use `N` then `S`) |
+| New file (`N`) / open (`O`) | Cursor, undo history, markers and window are reset; the session's completion words are kept |
+| `Ctrl-Q` | Same as `Q` (kept as a shortcut) |
+| Language | English by default; Korean via `--lang ko` or `WITMED_LANG=ko`. No in-editor switch key (the spec has none) |
 
-## 알려진 한계
+## Known limits
 
-- 버퍼는 줄 단위 `Vec<String>`입니다. 매우 큰 파일에는 rope로 바꿔야 합니다.
-- 자동완성은 입력할 때마다 문서 전체의 단어를 다시 셉니다.
-- UTF-8 파일만 엽니다.
+- The buffer is a plain list of lines; very large files need a rope.
+- Completion re-scans every word in the document on each keystroke.
+- Only UTF-8 files open.
+- OS error texts (for example "file not found" from the system) come in the OS's own language.
