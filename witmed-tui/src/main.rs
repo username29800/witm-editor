@@ -39,6 +39,11 @@ impl FsStorage {
 }
 
 impl Storage for FsStorage {
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        String::from_utf8(bytes).map_err(|_| "UTF-8 텍스트 파일이 아닙니다".into())
+    }
+
     fn write_file(&mut self, path: &str, contents: &str) -> Result<(), String> {
         let target = Path::new(path);
         let mut tmp = target.as_os_str().to_owned();

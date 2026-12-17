@@ -225,6 +225,7 @@ pub enum PromptKind {
     SaveDir { name: String },
     WindowSize,
     WindowEscape,
+    OpenPath,
 }
 
 #[derive(Clone, Debug)]
@@ -272,6 +273,7 @@ pub struct BarItem {
 
 /// Host services, so the core stays free of terminal and file-system code.
 pub trait Storage {
+    fn read_file(&mut self, path: &str) -> Result<String, String>;
     fn write_file(&mut self, path: &str, contents: &str) -> Result<(), String>;
     fn load_snippets(&mut self) -> BTreeMap<String, String>;
     fn save_snippets(&mut self, snippets: &BTreeMap<String, String>) -> Result<(), String>;
@@ -288,6 +290,9 @@ pub struct MemoryData {
 pub struct MemoryStorage(pub Rc<RefCell<MemoryData>>);
 
 impl Storage for MemoryStorage {
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        self.0.borrow().files.get(path).cloned().ok_or_else(|| "파일이 없습니다".into())
+    }
     fn write_file(&mut self, path: &str, contents: &str) -> Result<(), String> {
         self.0.borrow_mut().files.insert(path.into(), contents.into());
         Ok(())
@@ -322,7 +327,9 @@ pub struct Editor {
     pub search_highlight: Option<(Pos, Pos)>,
     pub snippets: BTreeMap<String, String>,
     pub quit: bool,
-    quit_armed: bool,
+    /// Key that must be pressed again to discard unsaved changes.
+    armed: Option<Key>,
+    prev_armed: Option<Key>,
     goal_col: Option<usize>,
     history: History,
     pending: Vec<Edit>,
@@ -364,7 +371,8 @@ impl Editor {
             search_highlight: None,
             snippets,
             quit: false,
-            quit_armed: false,
+            armed: None,
+            prev_armed: None,
             goal_col: None,
             history: History::default(),
             pending: Vec::new(),
@@ -396,17 +404,15 @@ impl Editor {
     }
 
     pub fn handle(&mut self, key: Key) {
+        // The discard guard only stays armed for the immediately following key.
+        self.prev_armed = self.armed.take();
+        self.message = None;
         if key == Key::Ctrl('q') {
-            if self.dirty && !self.quit_armed {
-                self.quit_armed = true;
-                self.message = Some("저장하지 않은 변경이 있습니다. 종료하려면 Ctrl-Q를 한 번 더 누르세요".into());
-            } else {
+            if self.guard_discard(key, "종료") {
                 self.quit = true;
             }
             return;
         }
-        self.quit_armed = false;
-        self.message = None;
 
         if self.prompt.is_some() {
             return self.on_prompt(key);
@@ -552,6 +558,7 @@ impl Editor {
             Key::Char('r') => self.open_prompt(PromptKind::Repeat, "반복 횟수", ""),
             Key::Char('u') => self.undo(),
             Key::Char('U') => self.redo(),
+            Key::Char('O' | 'N' | 'Q') => self.file_command(key),
             Key::Char('w') => self.open_window(false),
             Key::Char('d') => {
                 self.delete_marks.clear();
@@ -824,6 +831,7 @@ impl Editor {
                 self.open_prompt(PromptKind::WindowSize, "창 크기 (가로x세로)", &size);
             }
             Key::Char('D') => self.snippet_menu = Some(0),
+            Key::Char('O' | 'N' | 'Q') => self.file_command(key),
             Key::Char('S') => {
                 let name = self
                     .path
@@ -1069,6 +1077,19 @@ impl Editor {
                     _ => self.message = Some("형식: 가로x세로 (예: 40x8)".into()),
                 }
             }
+            PromptKind::OpenPath => {
+                if s.is_empty() {
+                    self.message = Some("경로가 비어 있습니다".into());
+                    return;
+                }
+                match self.storage.read_file(&s) {
+                    Ok(text) => {
+                        self.load_document(Document::parse(&text), Some(s.clone()));
+                        self.message = Some(format!("열림: {s}"));
+                    }
+                    Err(e) => self.message = Some(format!("열기 실패: {s}: {e}")),
+                }
+            }
             PromptKind::WindowEscape => {
                 if raw.is_empty() {
                     self.message = Some("이스케이프 패턴은 비어 있을 수 없습니다".into());
@@ -1077,6 +1098,58 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// True when it is fine to drop unsaved changes now; otherwise arms `key`
+    /// so that pressing it once more goes ahead.
+    fn guard_discard(&mut self, key: Key, what: &str) -> bool {
+        if !self.dirty || self.prev_armed == Some(key) {
+            return true;
+        }
+        self.armed = Some(key);
+        self.message = Some(format!("저장하지 않은 변경이 있습니다. {what}하려면 한 번 더 누르세요"));
+        false
+    }
+
+    /// shift-o (open), shift-n (new scratch buffer), shift-q (quit).
+    fn file_command(&mut self, key: Key) {
+        match key {
+            Key::Char('Q') if self.guard_discard(key, "종료") => self.quit = true,
+            Key::Char('N') if self.guard_discard(key, "새 파일을 시작") => {
+                self.load_document(Document::default(), None);
+                self.message = Some("새 스크래치 버퍼".into());
+            }
+            Key::Char('O') if self.guard_discard(key, "다른 파일을 열") => {
+                let dir = self
+                    .path
+                    .as_deref()
+                    .and_then(|p| Path::new(p).parent())
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .filter(|d| !d.is_empty())
+                    .map(|d| format!("{d}{}", std::path::MAIN_SEPARATOR))
+                    .unwrap_or_default();
+                self.open_prompt(PromptKind::OpenPath, "열 파일 경로", &dir);
+            }
+            _ => {}
+        }
+    }
+
+    /// Replace the whole editing session with `doc`.
+    fn load_document(&mut self, doc: Document, path: Option<String>) {
+        self.doc = doc;
+        self.path = path;
+        self.cursor = Pos::default();
+        self.dirty = false;
+        self.mode = Mode::Navigate;
+        self.window = None;
+        self.prompt = None;
+        self.snippet_menu = None;
+        self.delete_marks.clear();
+        self.dup = DupMarkers::default();
+        self.search_highlight = None;
+        self.goal_col = None;
+        self.history = History::default();
+        self.pending.clear();
     }
 
     fn persist_snippets(&mut self, ok: String) {
@@ -1140,6 +1213,9 @@ impl Editor {
                 k("m", Key::Char('m')),
                 k("u", Key::Char('u')),
                 k("shift-u", Key::Char('U')),
+                k("shift-o", Key::Char('O')),
+                k("shift-n", Key::Char('N')),
+                k("shift-q", Key::Char('Q')),
             ],
             UiState::WindowWaiting => {
                 let from_dup = self.window.as_ref().is_some_and(|w| w.from_duplicate);
@@ -1157,6 +1233,11 @@ impl Editor {
                     k("e", Key::Char('e')),
                     k("c", Key::Char('c')),
                     k("l", Key::Char('l')),
+                    // Only the shifted forms are bound, so these buttons send them
+                    // directly; plain q/n/o keys stay unbound to avoid accidents.
+                    k("q", Key::Char('Q')),
+                    k("n", Key::Char('N')),
+                    k("o", Key::Char('O')),
                     BarItem { label: "shift", action: BarAction::ShiftLatch, enabled: true },
                 ]
             }

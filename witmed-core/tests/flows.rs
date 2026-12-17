@@ -207,6 +207,79 @@ fn repeat_last_navigation() {
     assert_eq!(ed.cursor.line, 4);
 }
 
+/// Make an edit so the buffer is dirty.
+fn dirty(ed: &mut Editor) {
+    keys(ed, "w");
+    line(ed, "x");
+    line(ed, ".");
+    keys(ed, "i");
+    assert!(ed.dirty);
+}
+
+#[test]
+fn quit_needs_confirmation_when_dirty() {
+    let (mut ed, _) = editor("a\n");
+    keys(&mut ed, "Q");
+    assert!(ed.quit, "clean buffer quits at once");
+
+    let (mut ed, _) = editor("a\n");
+    dirty(&mut ed);
+    keys(&mut ed, "Q");
+    assert!(!ed.quit);
+    assert!(ed.message.is_some());
+    keys(&mut ed, "j"); // any other key disarms
+    keys(&mut ed, "Q");
+    assert!(!ed.quit);
+    keys(&mut ed, "Q");
+    assert!(ed.quit);
+}
+
+#[test]
+fn new_scratch_buffer_resets_session() {
+    let (mut ed, _) = editor("a\nb\n");
+    dirty(&mut ed);
+    keys(&mut ed, "NN");
+    assert_eq!(lines(&ed), [""]);
+    assert_eq!(ed.path, None);
+    assert!(!ed.dirty);
+    keys(&mut ed, "u"); // history belongs to the old buffer
+    assert_eq!(lines(&ed), [""]);
+}
+
+#[test]
+fn open_file_by_path() {
+    let (mut ed, storage) = editor("a\n");
+    storage.0.borrow_mut().files.insert("dir/other.txt".into(), "one\r\ntwo\r\n".into());
+    keys(&mut ed, "O");
+    assert_eq!(ed.prompt.as_ref().unwrap().input, format!("dir{}", std::path::MAIN_SEPARATOR));
+    ed.prompt.as_mut().unwrap().input.clear();
+    line(&mut ed, "dir/other.txt");
+    assert_eq!(lines(&ed), ["one", "two"]);
+    assert_eq!(ed.path.as_deref(), Some("dir/other.txt"));
+
+    keys(&mut ed, "O");
+    ed.prompt.as_mut().unwrap().input.clear();
+    line(&mut ed, "missing.txt");
+    assert!(ed.message.as_deref().unwrap().contains("열기 실패"));
+    assert_eq!(lines(&ed), ["one", "two"]);
+}
+
+#[test]
+fn file_commands_from_waiting_window() {
+    let (mut ed, _) = editor("a\n");
+    keys(&mut ed, "w");
+    line(&mut ed, ".");
+    keys(&mut ed, "q"); // plain q is not bound in the waiting state
+    assert_eq!(ed.ui_state(), UiState::WindowWaiting);
+    keys(&mut ed, "N");
+    assert_eq!(ed.ui_state(), UiState::Navigate);
+    assert!(ed.window.is_none());
+    keys(&mut ed, "w");
+    line(&mut ed, ".");
+    keys(&mut ed, "Q");
+    assert!(ed.quit);
+}
+
 #[test]
 fn snippets_and_save() {
     let (mut ed, storage) = editor("text\n");
