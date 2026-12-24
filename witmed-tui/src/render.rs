@@ -228,7 +228,12 @@ fn prompt_text(app: &App) -> Option<(String, usize)> {
     let p = ed.prompt.as_ref()?;
     let head = format!("{}: ", p.label);
     let cx = str_width(&head) + width_to(&p.input, p.cur);
-    Some((head + &p.input, cx))
+    let mut line = head + &p.input;
+    if !p.hint.is_empty() {
+        line.push_str("   ");
+        line.push_str(&p.hint);
+    }
+    Some((line, cx))
 }
 
 fn bar_style() -> Style {

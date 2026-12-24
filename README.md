@@ -62,6 +62,14 @@ A `FILE` that does not exist opens as an empty buffer bound to that path.
 
 With unsaved changes, `O`, `N` and `Q` must be pressed twice in a row.
 
+**Paths** are typed Unix-style: `/` separates directories, `~` is the home
+directory, `.` and `..` work as usual, and on Windows `/c/...` means drive `C:`
+(as in Git Bash; `C:\...` also works). In the open-file prompt `Tab` completes
+the path before the cursor: a single match is filled in (a directory gets a
+trailing `/`), several matches are filled to their common prefix and listed
+after the input. Hidden entries are offered when the name starts with `.`;
+case is ignored only when nothing matches exactly.
+
 ### Window mode — typing
 
 Anything typed goes into the window. `Ctrl-p/n/f/b` move to the previous row,

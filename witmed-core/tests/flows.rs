@@ -294,3 +294,70 @@ fn bar_lists_waiting_keys() {
         assert!(keys.iter().any(|x| x == k), "{k} missing from {keys:?}");
     }
 }
+
+#[test]
+fn open_prompt_completes_paths_with_tab() {
+    let mut st = MemoryStorage::default();
+    for f in ["src/main.rs", "src/lib.rs", "Readme.md", "res/a.txt", "res2/b.txt", ".hidden"] {
+        st.files.insert(f.into(), "x\n".into());
+    }
+    let mut ed = Editor::new(Box::new(st), Lang::En);
+    let input = |ed: &Editor| ed.prompt.as_ref().unwrap().input.clone();
+    let hint = |ed: &Editor| ed.prompt.as_ref().unwrap().hint.clone();
+    typ(&mut ed, "O");
+    assert_eq!(ed.prompt.as_ref().unwrap().kind, PromptKind::OpenPath);
+    // Several matches complete to their common prefix and are listed.
+    typ(&mut ed, "r");
+    ed.handle(Key::Tab);
+    assert_eq!(input(&ed), "res");
+    assert_eq!(hint(&ed), "res/  res2/");
+    // Typing clears the hint; a unique match completes, a directory gets '/'.
+    typ(&mut ed, "/");
+    assert_eq!(hint(&ed), "");
+    ed.handle(Key::Tab);
+    assert_eq!(input(&ed), "res/a.txt");
+    // Case is ignored only when nothing matches exactly.
+    for _ in 0..9 {
+        ed.handle(Key::Backspace);
+    }
+    typ(&mut ed, "rea");
+    ed.handle(Key::Tab);
+    assert_eq!(input(&ed), "Readme.md");
+    for _ in 0..9 {
+        ed.handle(Key::Backspace);
+    }
+    // Several matches with no longer common prefix only list them.
+    for _ in 0..9 {
+        ed.handle(Key::Backspace);
+    }
+    typ(&mut ed, "src/");
+    ed.handle(Key::Tab);
+    assert_eq!(input(&ed), "src/");
+    assert_eq!(hint(&ed), "lib.rs  main.rs");
+    typ(&mut ed, "m");
+    ed.handle(Key::Tab);
+    assert_eq!(input(&ed), "src/main.rs");
+    // Hidden entries need a leading dot; no match says so.
+    ed.handle(Key::Ctrl('a'));
+    for _ in 0..11 {
+        ed.handle(Key::Delete);
+    }
+    typ(&mut ed, ".");
+    ed.handle(Key::Tab);
+    assert_eq!(input(&ed), ".hidden");
+    typ(&mut ed, "z");
+    ed.handle(Key::Tab);
+    assert_eq!(hint(&ed), "(no match)");
+    // Completion only touches the text before the cursor.
+    for _ in 0..8 {
+        ed.handle(Key::Backspace);
+    }
+    typ(&mut ed, "src/l");
+    typ(&mut ed, "X");
+    ed.handle(Key::Left);
+    ed.handle(Key::Tab);
+    assert_eq!(input(&ed), "src/lib.rsX");
+    ed.handle(Key::Delete);
+    typ(&mut ed, "\n");
+    assert_eq!(ed.path(), Some("src/lib.rs"));
+}

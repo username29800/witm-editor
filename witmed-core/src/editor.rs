@@ -137,6 +137,8 @@ pub struct Prompt {
     pub input: String,
     /// Cursor in `input`, in graphemes.
     pub cur: usize,
+    /// Extra text shown after the input, such as path completion choices.
+    pub hint: String,
     confirm: Option<String>,
 }
 
@@ -239,6 +241,22 @@ fn move_of(key: Key) -> Option<Move> {
         Key::Char('-') | Key::End => Move::Last,
         _ => return None,
     })
+}
+
+/// Longest common prefix, compared without case; the text comes from the
+/// first name.
+fn common_prefix<'a>(mut names: impl Iterator<Item = &'a str>) -> String {
+    let Some(first) = names.next() else { return String::new() };
+    let mut n = first.chars().count();
+    for name in names {
+        n = first
+            .chars()
+            .zip(name.chars())
+            .take(n)
+            .take_while(|(a, b)| a == b || a.to_lowercase().eq(b.to_lowercase()))
+            .count();
+    }
+    first.chars().take(n).collect()
 }
 
 fn insert_at(s: &mut String, col: usize, t: &str) {
@@ -582,7 +600,7 @@ impl Editor {
     }
 
     fn ask(&mut self, kind: PromptKind, label: String, init: &str) {
-        self.prompt = Some(Prompt { kind, label, input: init.to_string(), cur: glen(init), confirm: None });
+        self.prompt = Some(Prompt { kind, label, input: init.to_string(), cur: glen(init), hint: String::new(), confirm: None });
     }
 
     // ----- key dispatch -----
@@ -1233,12 +1251,17 @@ impl Editor {
 
     fn prompt_key(&mut self, key: Key) {
         let p = self.prompt.as_mut().expect("prompt is open");
+        p.hint.clear();
         match key {
             Key::Char(c) => {
                 insert_at(&mut p.input, p.cur, c.encode_utf8(&mut [0; 4]));
                 p.cur += 1;
             }
-            Key::Tab => {}
+            Key::Tab => {
+                if p.kind == PromptKind::OpenPath {
+                    self.complete_path();
+                }
+            }
             Key::Backspace => {
                 if p.cur > 0 {
                     remove_at(&mut p.input, p.cur - 1);
@@ -1262,6 +1285,64 @@ impl Editor {
             Key::InputModeToggle => self.text_field_unavailable(),
             _ => {}
         }
+    }
+
+    /// Tab in the open-file prompt: completes the path before the cursor
+    /// from the entries of its directory. One match is completed (with a
+    /// trailing `/` for a directory); several are completed to their common
+    /// prefix and listed in the hint. Hidden entries are offered only when
+    /// the typed name starts with `.`; case is ignored when nothing matches
+    /// exactly.
+    fn complete_path(&mut self) {
+        let p = self.prompt.as_ref().expect("prompt is open");
+        let before = p.input[..gbyte(&p.input, p.cur)].to_string();
+        if before == "~" {
+            let p = self.prompt.as_mut().expect("prompt is open");
+            insert_at(&mut p.input, p.cur, "/");
+            p.cur += 1;
+            return;
+        }
+        let split = before.rfind('/').map_or(0, |i| i + 1);
+        let (dir, prefix) = before.split_at(split);
+        let entries = self.storage.list_dir(dir);
+        let hidden_ok = prefix.starts_with('.');
+        let pick = |fold: bool| -> Vec<(String, bool)> {
+            let low = prefix.to_lowercase();
+            let mut v: Vec<_> = entries
+                .iter()
+                .filter(|(n, _)| hidden_ok || !n.starts_with('.'))
+                .filter(|(n, _)| if fold { n.to_lowercase().starts_with(&low) } else { n.starts_with(prefix) })
+                .cloned()
+                .collect();
+            v.sort();
+            v
+        };
+        let mut found = pick(false);
+        if found.is_empty() {
+            found = pick(true);
+        }
+        let (fill, hint) = match found.as_slice() {
+            [] => (None, self.t("(no match)", "(일치 없음)").to_string()),
+            [(name, is_dir)] => (Some(format!("{name}{}", if *is_dir { "/" } else { "" })), String::new()),
+            many => {
+                let common = common_prefix(many.iter().map(|(n, _)| n.as_str()));
+                let fill = (glen(&common) > glen(prefix)).then_some(common);
+                const SHOWN: usize = 40;
+                let mut list: Vec<String> =
+                    many.iter().take(SHOWN).map(|(n, d)| format!("{n}{}", if *d { "/" } else { "" })).collect();
+                if many.len() > SHOWN {
+                    list.push(format!("… (+{})", many.len() - SHOWN));
+                }
+                (fill, list.join("  "))
+            }
+        };
+        let p = self.prompt.as_mut().expect("prompt is open");
+        if let Some(fill) = fill {
+            let after = p.input[before.len()..].to_string();
+            p.input = format!("{dir}{fill}{after}");
+            p.cur = glen(dir) + glen(&fill);
+        }
+        p.hint = hint;
     }
 
     fn submit(&mut self, p: Prompt) {
@@ -1488,8 +1569,12 @@ impl Editor {
             it("esc", "cancel", "취소", Some(Key::Esc));
             return v;
         }
-        if self.prompt.is_some() {
+        if let Some(p) = &self.prompt {
+            let open = p.kind == PromptKind::OpenPath;
             input_mode(&mut it);
+            if open {
+                it("tab", "complete path", "경로 자동완성", Some(Key::Tab));
+            }
             it("enter", "confirm", "확인", Some(Key::Enter));
             it("esc", "cancel", "취소", Some(Key::Esc));
             it("backspace", "erase", "지우기", Some(Key::Backspace));
