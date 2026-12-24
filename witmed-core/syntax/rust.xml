@@ -1,21 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- witmed syntax definition: Rust. Rules are tried in order; the first match wins. -->
 <syntax name="Rust" extensions="rs">
-  <region class="comment" start="//"/>
+  <region class="comment" start="//" end="$"/>
   <region class="comment" start="/*" end="*/" multiline="true"/>
+  <region class="string" start="r#&quot;" end="&quot;#" multiline="true"/>
   <region class="string" start="&quot;" end="&quot;" escape="\" multiline="true"/>
-  <pattern class="string" regex="'(\\.|[^'\\])'"/>
-  <pattern class="attribute" regex="#!?\[[^\]]*\]"/>
-  <keywords class="keyword">
-    as async await break const continue crate dyn else enum extern fn for if impl in
-    let loop match mod move mut pub ref return self static struct super trait type
-    unsafe use where while yield
-  </keywords>
-  <keywords class="constant">true false None Some Ok Err Self</keywords>
-  <keywords class="type">
-    bool char str u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64
-  </keywords>
-  <pattern class="macro" regex="[A-Za-z_][A-Za-z0-9_]*!"/>
-  <pattern class="number" regex="\b(0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(\.[0-9][0-9_]*)?([eE][+-]?[0-9_]+)?)([iu](8|16|32|64|128|size)|f32|f64)?\b"/>
-  <pattern class="type" regex="\b[A-Z][A-Za-z0-9_]*\b"/>
+  <pattern class="string" regex="'(\\.|[^\\'])+'"/>
+  <pattern class="preproc" regex="#!?\[[^\]]*\]"/>
+  <pattern class="function" regex="[a-z_][a-z0-9_]*!"/>
+  <keywords class="keyword">as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait type union unsafe use where while yield</keywords>
+  <keywords class="type">bool char str u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64</keywords>
+  <keywords class="constant">true false None Some Ok Err</keywords>
+  <pattern class="type" regex="[A-Z][A-Za-z0-9_]*"/>
+  <pattern class="number" regex="[0-9][0-9a-zA-Z_.]*"/>
 </syntax>

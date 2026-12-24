@@ -1,40 +1,37 @@
-//! The modal editing state machine. Frontends turn input into [`Key`]s,
-//! call [`Editor::handle`] and draw from the public state.
+//! The modal state machine. Frontends feed [`Key`]s to [`Editor::handle`]
+//! and draw what the public fields and accessors describe.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::rc::Rc;
 
+use crate::complete::Completer;
+use crate::doc::{advance, Document, Edit, History, Pos, Step};
 use crate::i18n::Lang;
-use crate::buffer::{Document, Edit, History, Pos, Transaction};
-use crate::text::{gbyte, glen, is_ws, word_spans, words};
+use crate::storage::{Snippets, Storage};
+use crate::text::{gbyte, glen, gslice, word_prefix, word_spans, words};
 
-/// Normalised input. Frontends map physical keys and button-bar clicks here.
+/// Input the editor understands. Frontends translate their own events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char),
-    Enter,
-    /// Shift/Ctrl/Alt/Super + Enter: newline that bypasses completion.
-    ForceNewline,
-    Tab,
-    Backspace,
-    Esc,
-    Up,
-    Down,
-    Left,
-    Right,
     Ctrl(char),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Motion {
+    Enter,
+    /// Shift/Ctrl/Alt/Super + Enter: a newline that skips completion.
+    ForceNewline,
+    Backspace,
+    Delete,
+    Esc,
+    Tab,
     Left,
-    Down,
-    Up,
     Right,
-    LineStart,
-    LineEnd,
+    Up,
+    Down,
+    Home,
+    End,
+    /// The one-shot shift button of the waiting-state bar.
+    ShiftToggle,
+    /// Key-code / text-field input switch (text fields need a GUI or web frontend).
+    InputModeToggle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,187 +43,91 @@ pub enum Mode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
+    /// Typing into the window.
     Active,
+    /// Window shown, one-shot commands accepted.
     Waiting,
-    /// Chained keyword search: the window is hidden.
+    /// Keyword chain search: window hidden, hjkl0- navigation.
     Searching,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct Completion {
-    pub items: Vec<String>,
-    pub selected: Option<usize>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    Left,
+    Down,
+    Up,
+    Right,
+    First,
+    Last,
 }
 
-#[derive(Clone, Debug)]
-pub struct SearchState {
-    /// How many leading window words the current chain has matched.
-    pub matched: usize,
-    pub phrase_start: Pos,
-    pub start: Pos,
-    pub end: Pos,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Completion {
+    pub items: Vec<String>,
+    pub index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chain {
+    /// Matched document words, first to last.
+    pub hits: Vec<(Pos, Pos)>,
+    /// Index of the last matched window word.
+    pub word: usize,
+    /// Cursor position after the last step; moving the cursor restarts the chain.
+    at: Pos,
 }
 
 #[derive(Clone, Debug)]
 pub struct Window {
+    /// Document position the window hangs from (its top-left corner).
+    pub anchor: Pos,
     pub lines: Vec<String>,
-    /// Insertion cursor inside the window (col may equal line length).
+    /// Cursor inside the window (line, grapheme column).
     pub cur: Pos,
     pub phase: Phase,
+    /// Content rows shown; grows with newlines and never shrinks.
+    pub rows: usize,
+    /// Opened from duplicate mode: changes go to every marker.
     pub from_duplicate: bool,
-    pub completion: Completion,
-    pub search: Option<SearchState>,
+    pub completion: Option<Completion>,
+    pub chain: Option<Chain>,
 }
 
 impl Window {
-    fn new(from_duplicate: bool) -> Self {
-        Window {
-            lines: vec![String::new()],
-            cur: Pos::default(),
-            phase: Phase::Active,
-            from_duplicate,
-            completion: Completion::default(),
-            search: None,
-        }
-    }
-
     pub fn text(&self) -> String {
         self.lines.join("\n")
     }
 
-    fn is_blank(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.lines.len() == 1 && self.lines[0].is_empty()
     }
 
-    fn set_text(&mut self, text: &str) {
-        self.lines = text.split('\n').map(str::to_owned).collect();
-        self.cur_to_end();
+    pub fn char_count(&self) -> usize {
+        self.lines.iter().map(|l| glen(l)).sum()
     }
 
-    fn append_lines(&mut self, text: &str) {
-        if self.is_blank() {
-            self.set_text(text);
-        } else {
-            self.lines.extend(text.split('\n').map(str::to_owned));
-            self.cur_to_end();
-        }
+    fn grow(&mut self) {
+        self.rows = self.rows.max(self.lines.len());
     }
 
-    fn cur_to_end(&mut self) {
-        let l = self.lines.len() - 1;
-        self.cur = Pos::new(l, glen(&self.lines[l]));
-    }
-
-    fn line_len(&self) -> usize {
-        glen(&self.lines[self.cur.line])
-    }
-
-    fn insert_char(&mut self, c: char) {
-        let line = &mut self.lines[self.cur.line];
-        let b = gbyte(line, self.cur.col);
-        line.insert(b, c);
-        self.cur.col = glen(&line[..b + c.len_utf8()]);
-    }
-
-    fn newline(&mut self) {
-        let line = &mut self.lines[self.cur.line];
-        let tail = line.split_off(gbyte(line, self.cur.col));
-        self.lines.insert(self.cur.line + 1, tail);
-        self.cur = Pos::new(self.cur.line + 1, 0);
-    }
-
-    fn backspace(&mut self) {
-        if self.cur.col > 0 {
-            let line = &mut self.lines[self.cur.line];
-            let (a, b) = (gbyte(line, self.cur.col - 1), gbyte(line, self.cur.col));
-            line.replace_range(a..b, "");
-            self.cur.col -= 1;
-        } else if self.cur.line > 0 {
-            let line = self.lines.remove(self.cur.line);
-            self.cur.line -= 1;
-            self.cur.col = glen(&self.lines[self.cur.line]);
-            self.lines[self.cur.line].push_str(&line);
-        }
-    }
-
-    /// `(byte start, prefix)` of the word being typed before the cursor.
-    fn prefix(&self) -> (usize, String) {
-        let line = &self.lines[self.cur.line];
-        let b = gbyte(line, self.cur.col);
-        let start = line[..b].rfind(is_ws).map(|i| i + 1).unwrap_or(0);
-        (start, line[start..b].to_owned())
-    }
-
-    fn accept(&mut self, word: &str) {
-        let (start, _) = self.prefix();
-        let line = &mut self.lines[self.cur.line];
-        let b = gbyte(line, self.cur.col);
-        line.replace_range(start..b, word);
-        self.cur.col = glen(&line[..start + word.len()]);
-    }
-
-    fn mv(&mut self, key: Key) {
-        let n = self.lines.len();
-        match key {
-            Key::Left | Key::Ctrl('b') => {
-                if self.cur.col > 0 {
-                    self.cur.col -= 1;
-                } else if self.cur.line > 0 {
-                    self.cur.line -= 1;
-                    self.cur.col = self.line_len();
-                }
-            }
-            Key::Right | Key::Ctrl('f') => {
-                if self.cur.col < self.line_len() {
-                    self.cur.col += 1;
-                } else if self.cur.line + 1 < n {
-                    self.cur = Pos::new(self.cur.line + 1, 0);
-                }
-            }
-            Key::Up | Key::Ctrl('p') => {
-                if self.cur.line > 0 {
-                    self.cur.line -= 1;
-                    self.cur.col = self.cur.col.min(self.line_len());
-                }
-            }
-            Key::Down | Key::Ctrl('n') => {
-                if self.cur.line + 1 < n {
-                    self.cur.line += 1;
-                    self.cur.col = self.cur.col.min(self.line_len());
-                }
-            }
-            Key::Ctrl('a') => self.cur.col = 0,
-            Key::Ctrl('e') => self.cur.col = self.line_len(),
-            _ => {}
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WindowConfig {
-    pub width: u16,
-    pub height: u16,
-    pub escape: String,
-}
-
-impl Default for WindowConfig {
-    fn default() -> Self {
-        WindowConfig { width: 40, height: 8, escape: ".".into() }
+    fn set_text(&mut self, t: &str) {
+        self.lines = t.split('\n').map(str::to_string).collect();
+        let last = self.lines.len() - 1;
+        self.cur = Pos::new(last, glen(&self.lines[last]));
+        self.grow();
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKind {
-    Repeat,
-    TakeChars,
-    SnippetSave,
-    SnippetLoad,
-    SnippetAppend,
-    SaveName,
-    SaveDir { name: String },
-    WindowSize,
-    WindowEscape,
+    RepeatCount,
     OpenPath,
+    TakeCount,
+    SnippetName,
+    WindowSize,
+    EscapePattern,
+    SaveName,
+    SaveDir(String),
 }
 
 #[derive(Clone, Debug)]
@@ -234,365 +135,575 @@ pub struct Prompt {
     pub kind: PromptKind,
     pub label: String,
     pub input: String,
-}
-
-/// Duplicate-mode markers. Range markers are derived from `src..=dst`.
-#[derive(Clone, Debug, Default)]
-pub struct DupMarkers {
-    pub cursors: Vec<Pos>,
-    pub src: Option<usize>,
-    pub dst: Option<usize>,
+    /// Cursor in `input`, in graphemes.
+    pub cur: usize,
+    confirm: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UiState {
-    Navigate,
-    Delete,
-    Duplicate,
-    WindowActive,
-    WindowWaiting,
-    WindowSearching,
-    Prompt,
-    SnippetMenu,
+pub enum PickKind {
+    Replace,
+    Append,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BarAction {
-    Key(Key),
-    /// One-shot shift: the next bar button is sent shifted.
-    ShiftLatch,
-    /// Key-code / text-field input mode switch (text field needs GUI/web).
-    InputModeToggle,
+/// Choosing a snippet for `l` / `p`.
+#[derive(Clone, Debug)]
+pub struct Picker {
+    pub kind: PickKind,
+    pub filter: String,
+    pub index: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The `D` snippet menu: browse and delete.
+#[derive(Clone, Debug)]
+pub struct SnippetMenu {
+    pub index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Window width in cells; 0 = up to the edge of the text area.
+    pub width: usize,
+    /// Content rows a new window starts with.
+    pub min_rows: usize,
+    /// A window line equal to this, followed by a newline, ends typing.
+    pub escape: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { width: 0, min_rows: 1, escape: ".".into() }
+    }
+}
+
+/// One entry of the button bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BarItem {
-    pub label: &'static str,
-    pub action: BarAction,
-    pub enabled: bool,
+    pub key: String,
+    pub desc: String,
+    /// What pressing the button sends; `None` for labels that cannot be pressed.
+    pub send: Option<Key>,
 }
 
-/// Host services, so the core stays free of terminal and file-system code.
-pub trait Storage {
-    fn read_file(&mut self, path: &str) -> Result<String, String>;
-    fn write_file(&mut self, path: &str, contents: &str) -> Result<(), String>;
-    fn load_snippets(&mut self) -> BTreeMap<String, String>;
-    fn save_snippets(&mut self, snippets: &BTreeMap<String, String>) -> Result<(), String>;
+/// Adds one bar item: key label, English and Korean description, key sent.
+type AddItem<'a> = dyn FnMut(&str, &str, &str, Option<Key>) + 'a;
+
+#[derive(Clone, Copy)]
+enum Finish {
+    Insert,
+    Append,
+    Discard,
 }
-
-#[derive(Default, Debug)]
-pub struct MemoryData {
-    pub files: BTreeMap<String, String>,
-    pub snippets: BTreeMap<String, String>,
-}
-
-/// In-memory storage for tests and hosts without a file system.
-#[derive(Clone, Default, Debug)]
-pub struct MemoryStorage(pub Rc<RefCell<MemoryData>>);
-
-impl Storage for MemoryStorage {
-    fn read_file(&mut self, path: &str) -> Result<String, String> {
-        self.0.borrow().files.get(path).cloned().ok_or_else(|| "file not found".into())
-    }
-    fn write_file(&mut self, path: &str, contents: &str) -> Result<(), String> {
-        self.0.borrow_mut().files.insert(path.into(), contents.into());
-        Ok(())
-    }
-    fn load_snippets(&mut self) -> BTreeMap<String, String> {
-        self.0.borrow().snippets.clone()
-    }
-    fn save_snippets(&mut self, s: &BTreeMap<String, String>) -> Result<(), String> {
-        self.0.borrow_mut().snippets = s.clone();
-        Ok(())
-    }
-}
-
-const MAX_COMPLETIONS: usize = 8;
-const MAX_REPEAT: usize = 1_000_000;
 
 pub struct Editor {
-    pub doc: Document,
+    pub lang: Lang,
+    doc: Document,
+    path: Option<String>,
+    dirty: bool,
+    version: u64,
     pub cursor: Pos,
-    pub path: Option<String>,
-    pub dirty: bool,
-    pub wrap: bool,
+    want_col: usize,
     pub mode: Mode,
     pub window: Option<Window>,
     pub prompt: Option<Prompt>,
-    /// Selected row while the snippet menu (shift-d) is open.
-    pub snippet_menu: Option<usize>,
+    pub picker: Option<Picker>,
+    pub menu: Option<SnippetMenu>,
+    /// Lines marked in delete mode.
     pub delete_marks: BTreeSet<usize>,
-    pub dup: DupMarkers,
-    pub config: WindowConfig,
+    /// Cursor markers of duplicate mode.
+    pub cursor_markers: Vec<Pos>,
+    pub src: Option<usize>,
+    pub dst: Option<usize>,
+    pub wrap: bool,
+    pub config: Config,
     pub message: Option<String>,
-    pub search_highlight: Option<(Pos, Pos)>,
-    pub snippets: BTreeMap<String, String>,
     pub quit: bool,
-    /// UI language for messages and labels.
-    pub lang: Lang,
-    /// Key that must be pressed again to discard unsaved changes.
-    armed: Option<Key>,
-    prev_armed: Option<Key>,
-    goal_col: Option<usize>,
-    /// Bumped on every document change; lets frontends invalidate caches.
-    doc_version: u64,
     history: History,
-    pending: Vec<Edit>,
-    pending_cursor: Pos,
-    last_motion: Option<Motion>,
-    word_history: BTreeSet<String>,
+    tx: Option<Step>,
+    last_move: Option<Move>,
+    completer: Completer,
+    snippets: Snippets,
+    shift: bool,
+    guard: Option<Key>,
+    armed: Option<Key>,
     storage: Box<dyn Storage>,
 }
 
-fn motion_of(key: Key) -> Option<Motion> {
+fn move_of(key: Key) -> Option<Move> {
     Some(match key {
-        Key::Char('h') | Key::Left => Motion::Left,
-        Key::Char('j') | Key::Down => Motion::Down,
-        Key::Char('k') | Key::Up => Motion::Up,
-        Key::Char('l') | Key::Right => Motion::Right,
-        Key::Char('0') => Motion::LineStart,
-        Key::Char('-') => Motion::LineEnd,
+        Key::Char('h') | Key::Left => Move::Left,
+        Key::Char('j') | Key::Down => Move::Down,
+        Key::Char('k') | Key::Up => Move::Up,
+        Key::Char('l') | Key::Right => Move::Right,
+        Key::Char('0') | Key::Home => Move::First,
+        Key::Char('-') | Key::End => Move::Last,
         _ => return None,
     })
 }
 
+fn insert_at(s: &mut String, col: usize, t: &str) {
+    let b = gbyte(s, col);
+    s.insert_str(b, t);
+}
+
+fn remove_at(s: &mut String, col: usize) {
+    let a = gbyte(s, col);
+    let b = gbyte(s, col + 1);
+    s.replace_range(a..b, "");
+}
+
 impl Editor {
-    pub fn new(doc: Document, path: Option<String>, mut storage: Box<dyn Storage>) -> Self {
+    pub fn new(mut storage: Box<dyn Storage>, lang: Lang) -> Self {
         let snippets = storage.load_snippets();
         Editor {
-            doc,
-            cursor: Pos::default(),
-            path,
+            lang,
+            doc: Document::new(),
+            path: None,
             dirty: false,
-            wrap: true,
+            version: 0,
+            cursor: Pos::default(),
+            want_col: 0,
             mode: Mode::Navigate,
             window: None,
             prompt: None,
-            snippet_menu: None,
+            picker: None,
+            menu: None,
             delete_marks: BTreeSet::new(),
-            dup: DupMarkers::default(),
-            config: WindowConfig::default(),
+            cursor_markers: Vec::new(),
+            src: None,
+            dst: None,
+            wrap: false,
+            config: Config::default(),
             message: None,
-            search_highlight: None,
-            snippets,
             quit: false,
-            lang: Lang::default(),
-            armed: None,
-            prev_armed: None,
-            goal_col: None,
-            doc_version: 0,
             history: History::default(),
-            pending: Vec::new(),
-            pending_cursor: Pos::default(),
-            last_motion: None,
-            word_history: BTreeSet::new(),
+            tx: None,
+            last_move: None,
+            completer: Completer::default(),
+            snippets,
+            shift: false,
+            guard: None,
+            armed: None,
             storage,
         }
     }
 
-    pub fn ui_state(&self) -> UiState {
-        if self.prompt.is_some() {
-            UiState::Prompt
-        } else if self.snippet_menu.is_some() {
-            UiState::SnippetMenu
-        } else if let Some(w) = &self.window {
-            match w.phase {
-                Phase::Active => UiState::WindowActive,
-                Phase::Waiting => UiState::WindowWaiting,
-                Phase::Searching => UiState::WindowSearching,
-            }
-        } else {
-            match self.mode {
-                Mode::Navigate => UiState::Navigate,
-                Mode::Delete => UiState::Delete,
-                Mode::Duplicate => UiState::Duplicate,
-            }
+    fn t(&self, en: &str, ko: &str) -> String {
+        self.lang.pick(en, ko).to_string()
+    }
+
+    fn say(&mut self, en: &str, ko: &str) {
+        self.message = Some(self.t(en, ko));
+    }
+
+    // ----- read access for frontends -----
+
+    pub fn doc(&self) -> &Document {
+        &self.doc
+    }
+
+    /// Changes whenever the text changes.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+
+    pub fn file_name(&self) -> Option<String> {
+        let p = self.path.as_deref()?;
+        Path::new(p).file_name().map(|f| f.to_string_lossy().into_owned())
+    }
+
+    pub fn snippets(&self) -> &Snippets {
+        &self.snippets
+    }
+
+    pub fn shift_latched(&self) -> bool {
+        self.shift
+    }
+
+    pub fn completer(&self) -> &Completer {
+        &self.completer
+    }
+
+    /// Duplicate-mode markers: cursor markers plus the start of every line
+    /// in the src–dst range, sorted.
+    pub fn markers(&self) -> Vec<Pos> {
+        let mut v = self.cursor_markers.clone();
+        let last = self.doc.line_count() - 1;
+        match (self.src, self.dst) {
+            (Some(a), Some(b)) => v.extend((a.min(b)..=a.max(b).min(last)).map(|l| Pos::new(l, 0))),
+            (Some(a), None) | (None, Some(a)) => v.push(Pos::new(a.min(last), 0)),
+            (None, None) => {}
+        }
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// Words matched by the chain search.
+    pub fn search_hits(&self) -> &[(Pos, Pos)] {
+        match self.window.as_ref().and_then(|w| w.chain.as_ref()) {
+            Some(c) => &c.hits,
+            None => &[],
         }
     }
 
-    pub fn handle(&mut self, key: Key) {
-        // The discard guard only stays armed for the immediately following key.
-        self.prev_armed = self.armed.take();
-        self.message = None;
-        if key == Key::Ctrl('q') {
-            if self.guard_discard(key, "quit", "종료") {
-                self.quit = true;
-            }
-            return;
-        }
+    /// Picker entries after filtering.
+    pub fn picker_names(&self) -> Vec<String> {
+        let Some(p) = &self.picker else { return Vec::new() };
+        let f = p.filter.to_lowercase();
+        self.snippets.keys().filter(|k| k.to_lowercase().contains(&f)).cloned().collect()
+    }
 
-        if self.prompt.is_some() {
-            return self.on_prompt(key);
+    pub fn window_status(&self) -> String {
+        let Some(w) = &self.window else { return String::new() };
+        match self.lang {
+            Lang::En => format!(
+                "lines {}  chars {}  row {} col {}",
+                w.lines.len(),
+                w.char_count(),
+                w.cur.line + 1,
+                w.cur.col + 1
+            ),
+            Lang::Ko => format!(
+                "줄 {}  글자 {}  행 {} 열 {}",
+                w.lines.len(),
+                w.char_count(),
+                w.cur.line + 1,
+                w.cur.col + 1
+            ),
         }
-        if self.snippet_menu.is_some() {
-            return self.on_snippet_menu(key);
-        }
-        if let Some(phase) = self.window.as_ref().map(|w| w.phase) {
-            return match phase {
-                Phase::Active => self.on_active(key),
-                Phase::Waiting => self.on_waiting(key),
-                Phase::Searching => self.on_searching(key),
+    }
+
+    pub fn mode_label(&self) -> String {
+        if let Some(w) = &self.window {
+            let s = match w.phase {
+                Phase::Active => self.t("WINDOW", "창"),
+                Phase::Waiting => self.t("WINDOW (waiting)", "창 (대기)"),
+                Phase::Searching => self.t("WINDOW (search)", "창 (연쇄 검색)"),
             };
+            return if w.from_duplicate { format!("{s} {}", self.t("[dup]", "[복제]")) } else { s };
         }
         match self.mode {
-            Mode::Navigate => self.on_navigate(key),
-            Mode::Delete => self.on_delete(key),
-            Mode::Duplicate => self.on_duplicate(key),
+            Mode::Navigate => self.t("NAVIGATE", "탐색"),
+            Mode::Delete => self.t("DELETE", "삭제"),
+            Mode::Duplicate => self.t("DUPLICATE", "복제"),
         }
     }
 
-    // ---------------------------------------------------------------- motion
+    // ----- files -----
 
-    fn clamp(&self, p: Pos) -> Pos {
-        let line = p.line.min(self.doc.line_count() - 1);
-        let max = self.doc.line_len(line).saturating_sub(1);
-        Pos::new(line, p.col.min(max))
-    }
-
-    fn do_motion(&mut self, m: Motion) {
-        self.last_motion = Some(m);
-        let last = self.doc.line_count() - 1;
-        let mut p = self.cursor;
-        match m {
-            Motion::Up | Motion::Down => {
-                let goal = self.goal_col.unwrap_or(p.col);
-                p.line = if m == Motion::Up { p.line.saturating_sub(1) } else { (p.line + 1).min(last) };
-                p.col = goal;
-                self.cursor = self.clamp(p);
-                self.goal_col = Some(goal);
-                return;
+    /// Opens `path`; a missing file starts an empty buffer bound to it.
+    pub fn open(&mut self, path: &str) {
+        match self.storage.read_file(path) {
+            Ok(Some(text)) => {
+                self.load_document(Document::from_text(&text), Some(path.to_string()));
+                self.message = Some(format!("{} {path}", self.t("Opened", "열었습니다:")));
             }
-            Motion::Left => p.col = p.col.saturating_sub(1),
-            Motion::Right => p.col += 1,
-            Motion::LineStart => p.col = 0,
-            Motion::LineEnd => p.col = usize::MAX,
+            Ok(None) => {
+                self.load_document(Document::new(), Some(path.to_string()));
+                self.message = Some(format!("{} {path}", self.t("New file:", "새 파일:")));
+            }
+            Err(e) => self.message = Some(format!("{}: {e}", self.t("Cannot open", "열 수 없습니다"))),
         }
-        self.goal_col = None;
-        self.cursor = self.clamp(p);
     }
 
-    // ------------------------------------------------------------- recording
+    fn load_document(&mut self, doc: Document, path: Option<String>) {
+        if let Some(w) = self.window.take() {
+            self.completer.learn(&w.text());
+        }
+        self.end_tx();
+        self.doc = doc;
+        self.path = path;
+        self.dirty = false;
+        self.version += 1;
+        self.cursor = Pos::default();
+        self.want_col = 0;
+        self.mode = Mode::Navigate;
+        self.prompt = None;
+        self.picker = None;
+        self.menu = None;
+        self.delete_marks.clear();
+        self.clear_markers();
+        self.history = History::default();
+    }
 
-    /// Changes whenever the document text changes (edits, undo/redo, open, new).
-    pub fn doc_version(&self) -> u64 {
-        self.doc_version
+    fn write_to(&mut self, path: String) {
+        let text = self.doc.to_text();
+        match self.storage.write_file(&path, &text) {
+            Ok(()) => {
+                self.dirty = false;
+                self.message = Some(format!("{} {path}", self.t("Saved", "저장했습니다:")));
+                self.path = Some(path);
+            }
+            Err(e) => self.message = Some(format!("{}: {e}", self.t("Cannot save", "저장할 수 없습니다"))),
+        }
+    }
+
+    // ----- editing primitives -----
+
+    fn begin_tx(&mut self) {
+        self.tx = Some(Step { edits: Vec::new(), before: self.cursor, after: self.cursor });
+    }
+
+    fn end_tx(&mut self) {
+        if let Some(mut s) = self.tx.take() {
+            s.after = self.cursor;
+            self.history.record(s);
+        }
     }
 
     fn apply(&mut self, e: Edit) {
-        e.apply(&mut self.doc);
-        self.doc_version += 1;
-        for m in &mut self.dup.cursors {
+        if e.removed.is_empty() && e.inserted.is_empty() {
+            return;
+        }
+        if !self.doc.apply(&e) {
+            debug_assert!(false, "edit does not match the document: {e:?}");
+            return;
+        }
+        self.cursor = e.adjust(self.cursor);
+        for m in &mut self.cursor_markers {
             *m = e.adjust(*m);
         }
-        for l in [&mut self.dup.src, &mut self.dup.dst].into_iter().flatten() {
+        self.cursor_markers.sort();
+        self.cursor_markers.dedup();
+        for l in [&mut self.src, &mut self.dst].into_iter().flatten() {
             *l = e.adjust(Pos::new(*l, 0)).line;
         }
-        self.pending.push(e);
+        if let Some(w) = &mut self.window {
+            w.anchor = e.adjust(w.anchor);
+        }
+        self.version += 1;
         self.dirty = true;
-    }
-
-    fn insert_text(&mut self, at: Pos, text: &str) -> Pos {
-        if text.is_empty() {
-            return at;
-        }
-        let end = Document::advance(at, text);
-        self.apply(Edit::Insert { at, text: text.to_owned() });
-        end
-    }
-
-    fn delete_range(&mut self, a: Pos, b: Pos) -> String {
-        if a >= b {
-            return String::new();
-        }
-        let text = self.doc.text_range(a, b);
-        self.apply(Edit::Delete { at: a, text: text.clone() });
-        text
-    }
-
-    fn delete_line(&mut self, l: usize) {
-        let n = self.doc.line_count();
-        if n == 1 {
-            let end = self.doc.end_of(0);
-            self.delete_range(Pos::new(0, 0), end);
-        } else if l + 1 < n {
-            self.delete_range(Pos::new(l, 0), Pos::new(l + 1, 0));
-        } else {
-            let (a, b) = (self.doc.end_of(l - 1), self.doc.end_of(l));
-            self.delete_range(a, b);
+        match &mut self.tx {
+            Some(s) => s.edits.push(e),
+            None => {
+                let before = self.cursor;
+                self.history.record(Step { edits: vec![e], before, after: before });
+            }
         }
     }
 
-    fn begin(&mut self) {
-        self.pending.clear();
-        self.pending_cursor = self.cursor;
+    fn max_col(&self, line: usize) -> usize {
+        self.doc.line_len(line).saturating_sub(1)
     }
 
-    fn commit(&mut self) {
-        self.cursor = self.clamp(self.cursor);
-        let edits = std::mem::take(&mut self.pending);
-        self.history.push(Transaction {
-            edits,
-            cursor_before: self.pending_cursor,
-            cursor_after: self.cursor,
-        });
+    fn clamp_cursor(&mut self) {
+        self.cursor.line = self.cursor.line.min(self.doc.line_count() - 1);
+        self.cursor.col = self.cursor.col.min(self.max_col(self.cursor.line));
+    }
+
+    fn do_move(&mut self, m: Move) {
+        let Pos { mut line, mut col } = self.cursor;
+        match m {
+            Move::Left => {
+                col = col.saturating_sub(1);
+                self.want_col = col;
+            }
+            Move::Right => {
+                if col < self.max_col(line) {
+                    col += 1;
+                }
+                self.want_col = col;
+            }
+            Move::Up | Move::Down => {
+                if m == Move::Up && line > 0 {
+                    line -= 1;
+                } else if m == Move::Down && line + 1 < self.doc.line_count() {
+                    line += 1;
+                }
+                col = self.want_col.min(self.max_col(line));
+            }
+            Move::First => {
+                col = 0;
+                self.want_col = 0;
+            }
+            Move::Last => {
+                col = self.max_col(line);
+                self.want_col = usize::MAX;
+            }
+        }
+        self.cursor = Pos::new(line, col);
+        self.last_move = Some(m);
     }
 
     fn undo(&mut self) {
-        match self.history.undo(&mut self.doc) {
-            Some(p) => {
-                self.cursor = self.clamp(p);
-                self.dirty = true;
-                self.doc_version += 1;
-            }
-            None => self.message = Some(self.lang.pick("Nothing to undo", "되돌릴 작업이 없습니다").into()),
+        let Some(step) = self.history.take_undo() else {
+            return self.say("Nothing to undo", "되돌릴 내용이 없습니다");
+        };
+        for e in step.edits.iter().rev() {
+            self.doc.apply(&e.inverse());
         }
+        self.cursor = step.before;
+        self.after_history();
+        self.history.push_redo(step);
+        self.say("Undone", "되돌렸습니다");
     }
 
     fn redo(&mut self) {
-        match self.history.redo(&mut self.doc) {
-            Some(p) => {
-                self.cursor = self.clamp(p);
-                self.dirty = true;
-                self.doc_version += 1;
+        let Some(step) = self.history.take_redo() else {
+            return self.say("Nothing to redo", "다시 실행할 내용이 없습니다");
+        };
+        for e in &step.edits {
+            self.doc.apply(e);
+        }
+        self.cursor = step.after;
+        self.after_history();
+        self.history.push_undo(step);
+        self.say("Redone", "다시 실행했습니다");
+    }
+
+    fn after_history(&mut self) {
+        self.version += 1;
+        self.dirty = true;
+        self.clamp_cursor();
+        self.want_col = self.cursor.col;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    fn clear_markers(&mut self) {
+        self.cursor_markers.clear();
+        self.src = None;
+        self.dst = None;
+    }
+
+    fn ask(&mut self, kind: PromptKind, label: String, init: &str) {
+        self.prompt = Some(Prompt { kind, label, input: init.to_string(), cur: glen(init), confirm: None });
+    }
+
+    // ----- key dispatch -----
+
+    pub fn handle(&mut self, key: Key) {
+        if key == Key::ShiftToggle {
+            self.shift = !self.shift;
+            return;
+        }
+        let key = match key {
+            Key::Char(c) if self.shift => Key::Char(c.to_uppercase().next().unwrap_or(c)),
+            k => k,
+        };
+        self.shift = false;
+        self.armed = self.guard.take();
+        self.message = None;
+        if self.menu.is_some() {
+            self.menu_key(key);
+        } else if self.picker.is_some() {
+            self.picker_key(key);
+        } else if self.prompt.is_some() {
+            self.prompt_key(key);
+        } else if let Some(w) = &self.window {
+            match w.phase {
+                Phase::Active => self.active_key(key),
+                Phase::Waiting => self.waiting_key(key),
+                Phase::Searching => self.search_key(key),
             }
-            None => self.message = Some(self.lang.pick("Nothing to redo", "다시 실행할 작업이 없습니다").into()),
+        } else {
+            match self.mode {
+                Mode::Navigate => self.nav_key(key),
+                Mode::Delete => self.delete_key(key),
+                Mode::Duplicate => self.dup_key(key),
+            }
         }
     }
 
-    // ----------------------------------------------------------------- modes
-
-    fn on_navigate(&mut self, key: Key) {
-        if let Some(m) = motion_of(key) {
-            return self.do_motion(m);
+    fn nav_key(&mut self, key: Key) {
+        if let Some(m) = move_of(key) {
+            return self.do_move(m);
         }
         match key {
+            Key::Char('w') => self.open_window(false),
             Key::Char('e') => {
                 self.wrap = !self.wrap;
-                self.message = Some(self.lang.pick(if self.wrap { "Line wrap on" } else { "Line wrap off" }, if self.wrap { "줄바꿈 켬" } else { "줄바꿈 끔" }).into());
+                if self.wrap {
+                    self.say("Line wrapping on", "줄 바꿈 표시 켬");
+                } else {
+                    self.say("Line wrapping off", "줄 바꿈 표시 끔");
+                }
             }
-            Key::Char('r') => self.open_prompt(PromptKind::Repeat, self.lang.pick("Repeat count", "반복 횟수"), ""),
+            Key::Char('r') => {
+                if self.last_move.is_none() {
+                    self.say("No movement to repeat yet", "반복할 이동이 아직 없습니다");
+                } else {
+                    let l = self.t("Repeat last movement how many times", "마지막 이동 반복 횟수");
+                    self.ask(PromptKind::RepeatCount, l, "");
+                }
+            }
+            Key::Char('d') => {
+                self.mode = Mode::Delete;
+                self.delete_marks.clear();
+            }
+            Key::Char('m') => {
+                self.mode = Mode::Duplicate;
+                self.clear_markers();
+            }
             Key::Char('u') => self.undo(),
             Key::Char('U') => self.redo(),
             Key::Char('O' | 'N' | 'Q') => self.file_command(key),
-            Key::Char('w') => self.open_window(false),
-            Key::Char('d') => {
-                self.delete_marks.clear();
-                self.mode = Mode::Delete;
-            }
-            Key::Char('m') => {
-                self.dup = DupMarkers::default();
-                self.mode = Mode::Duplicate;
-            }
             _ => {}
         }
     }
 
-    fn on_delete(&mut self, key: Key) {
-        if let Some(m) = motion_of(key) {
-            return self.do_motion(m);
+    /// Open (O/o), new (N/n), quit (Q/q). With unsaved changes or a
+    /// non-empty window the same key must be pressed twice in a row.
+    fn file_command(&mut self, key: Key) {
+        let Key::Char(c) = key else { return };
+        let c = c.to_ascii_uppercase();
+        let window_content = self.window.as_ref().is_some_and(|w| !w.is_empty());
+        if (self.dirty || window_content) && self.armed != Some(key) {
+            self.guard = Some(key);
+            let k = match key {
+                Key::Char(k) => k,
+                _ => c,
+            };
+            self.message = Some(match (self.lang, c) {
+                (Lang::En, 'Q') => format!("Unsaved changes. Press {k} again to quit without saving."),
+                (Lang::En, 'N') => format!("Unsaved changes. Press {k} again to discard them."),
+                (Lang::En, _) => format!("Unsaved changes. Press {k} again to open another file."),
+                (Lang::Ko, 'Q') => format!("저장하지 않은 변경 사항이 있습니다. 저장하지 않고 끝내려면 {k}를 한 번 더 누르세요."),
+                (Lang::Ko, 'N') => format!("저장하지 않은 변경 사항이 있습니다. 버리려면 {k}를 한 번 더 누르세요."),
+                (Lang::Ko, _) => format!("저장하지 않은 변경 사항이 있습니다. 다른 파일을 열려면 {k}를 한 번 더 누르세요."),
+            });
+            return;
+        }
+        match c {
+            'Q' => {
+                if let Some(w) = self.window.take() {
+                    self.completer.learn(&w.text());
+                }
+                self.end_tx();
+                self.quit = true;
+            }
+            'N' => {
+                self.load_document(Document::new(), None);
+                self.say("New scratch buffer", "새 스크래치 버퍼");
+            }
+            _ => {
+                let l = self.t("Open file", "열 파일");
+                self.ask(PromptKind::OpenPath, l, "");
+            }
+        }
+    }
+
+    fn delete_key(&mut self, key: Key) {
+        if let Some(m) = move_of(key) {
+            return self.do_move(m);
         }
         match key {
-            Key::Char('x') | Key::Char('d') => {
+            Key::Char('x' | 'd') => {
                 let l = self.cursor.line;
                 if !self.delete_marks.remove(&l) {
                     self.delete_marks.insert(l);
@@ -600,19 +711,25 @@ impl Editor {
             }
             Key::Enter => {
                 if self.delete_marks.is_empty() {
-                    self.message = Some(self.lang.pick("No lines are marked", "표시된 줄이 없습니다").into());
-                    return;
+                    return self.say("No lines marked", "표시된 줄이 없습니다");
                 }
-                self.begin();
+                let n = self.delete_marks.len();
+                self.begin_tx();
                 let marks: Vec<usize> = self.delete_marks.iter().rev().copied().collect();
                 for l in marks {
-                    self.delete_line(l);
+                    let e = self.doc.delete_line_edit(l);
+                    self.apply(e);
                 }
-                self.commit();
+                self.clamp_cursor();
+                self.end_tx();
                 self.delete_marks.clear();
                 self.mode = Mode::Navigate;
+                self.message = Some(match self.lang {
+                    Lang::En => format!("Deleted {n} line(s)"),
+                    Lang::Ko => format!("{n}줄을 삭제했습니다"),
+                });
             }
-            Key::Char('q') | Key::Esc => {
+            Key::Char('q') => {
                 self.delete_marks.clear();
                 self.mode = Mode::Navigate;
             }
@@ -620,690 +737,854 @@ impl Editor {
         }
     }
 
-    fn on_duplicate(&mut self, key: Key) {
-        if let Some(m) = motion_of(key) {
-            return self.do_motion(m);
+    fn dup_key(&mut self, key: Key) {
+        if let Some(m) = move_of(key) {
+            return self.do_move(m);
         }
         match key {
             Key::Char('r') => {
                 let c = self.cursor;
-                if let Some(i) = self.dup.cursors.iter().position(|&p| p == c) {
-                    self.dup.cursors.remove(i);
+                if let Some(i) = self.cursor_markers.iter().position(|m| *m == c) {
+                    self.cursor_markers.remove(i);
                 } else {
-                    self.dup.cursors.push(c);
+                    self.cursor_markers.push(c);
+                    self.cursor_markers.sort();
                 }
             }
-            Key::Char('s') => self.dup.src = Some(self.cursor.line),
-            Key::Char('d') => self.dup.dst = Some(self.cursor.line),
+            Key::Char('s') => self.src = Some(self.cursor.line),
+            Key::Char('d') => self.dst = Some(self.cursor.line),
             Key::Char('w') => {
-                if self.duplicate_targets().is_empty() {
-                    self.message = Some(self.lang.pick("Place a marker before opening a window", "마커가 없어 창 모드로 진입할 수 없습니다").into());
+                if self.markers().is_empty() {
+                    self.say("Place a marker first (r, s, d)", "먼저 마커를 배치하세요 (r, s, d)");
                 } else {
                     self.open_window(true);
                 }
             }
-            Key::Char('q') | Key::Esc => {
-                self.dup = DupMarkers::default();
+            Key::Char('q') => {
+                self.clear_markers();
                 self.mode = Mode::Navigate;
             }
             _ => {}
         }
     }
 
-    /// All marker positions, deduplicated and sorted.
-    pub fn duplicate_targets(&self) -> Vec<Pos> {
-        let n = self.doc.line_count();
-        let mut v = self.dup.cursors.clone();
-        match (self.dup.src, self.dup.dst) {
-            (Some(a), Some(b)) => v.extend((a.min(b)..=a.max(b)).map(|l| Pos::new(l, 0))),
-            (Some(a), None) | (None, Some(a)) => v.push(Pos::new(a, 0)),
-            (None, None) => {}
-        }
-        v.retain(|p| p.line < n);
-        v.sort();
-        v.dedup();
-        v
+    // ----- window -----
+
+    fn open_window(&mut self, from_duplicate: bool) {
+        self.window = Some(Window {
+            anchor: self.cursor,
+            lines: vec![String::new()],
+            cur: Pos::default(),
+            phase: Phase::Active,
+            rows: self.config.min_rows.max(1),
+            from_duplicate,
+            completion: None,
+            chain: None,
+        });
+        self.begin_tx();
     }
 
-    /// Target lines for line-wise commands, deduplicated, bottom first.
-    fn target_lines_desc(&self) -> Vec<usize> {
-        let mut v: Vec<usize> = self.duplicate_targets().iter().map(|p| p.line).collect();
+    fn win(&mut self) -> &mut Window {
+        self.window.as_mut().expect("window is open")
+    }
+
+    fn close_window(&mut self) {
+        if let Some(w) = self.window.take() {
+            self.completer.learn(&w.text());
+        }
+        self.clamp_cursor();
+        self.end_tx();
+        self.want_col = self.cursor.col;
+    }
+
+    fn at_escape_line(&self) -> bool {
+        let w = self.window.as_ref().expect("window is open");
+        w.lines[w.cur.line] == self.config.escape
+    }
+
+    /// Removes the escape line and stops typing.
+    fn escape_window(&mut self) {
+        let w = self.win();
+        let row = w.cur.line;
+        if w.lines.len() > 1 {
+            w.lines.remove(row);
+            w.cur = if row == 0 {
+                Pos::default()
+            } else {
+                Pos::new(row - 1, glen(&w.lines[row - 1]))
+            };
+        } else {
+            w.lines[0].clear();
+            w.cur = Pos::default();
+        }
+        self.enter_waiting();
+    }
+
+    fn enter_waiting(&mut self) {
+        let w = self.win();
+        w.phase = Phase::Waiting;
+        w.completion = None;
+        let text = w.text();
+        self.completer.learn(&text);
+    }
+
+    fn win_newline(&mut self) {
+        let w = self.win();
+        let row = w.cur.line;
+        let b = gbyte(&w.lines[row], w.cur.col);
+        let rest = w.lines[row].split_off(b);
+        w.lines.insert(row + 1, rest);
+        w.cur = Pos::new(row + 1, 0);
+        w.grow();
+    }
+
+    fn win_insert(&mut self, s: &str) {
+        let w = self.win();
+        let Pos { line, col } = w.cur;
+        insert_at(&mut w.lines[line], col, s);
+        w.cur.col += glen(s);
+    }
+
+    /// Completion candidates for the word before the window cursor: words of
+    /// the window itself, then the session history and nearby document words.
+    fn completion_candidates(&self) -> Vec<String> {
+        let w = self.window.as_ref().expect("window is open");
+        let line = &w.lines[w.cur.line];
+        let (start, prefix) = word_prefix(line, w.cur.col);
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for (i, l) in w.lines.iter().enumerate().rev() {
+            for (a, b) in word_spans(l).into_iter().rev() {
+                if i == w.cur.line && a == start {
+                    continue;
+                }
+                let word = gslice(l, a, b);
+                if word.len() > prefix.len() && word.starts_with(prefix) && !out.iter().any(|o| o == word) {
+                    out.push(word.to_string());
+                }
+            }
+        }
+        for c in self.completer.candidates(prefix, &self.doc, self.cursor) {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn accept_completion(&mut self) {
+        let w = self.win();
+        let Some(c) = w.completion.take() else { return };
+        let item = &c.items[c.index];
+        let line = &mut w.lines[w.cur.line];
+        let (start, _) = word_prefix(line, w.cur.col);
+        let a = gbyte(line, start);
+        let b = gbyte(line, w.cur.col);
+        line.replace_range(a..b, item);
+        w.cur.col = start + glen(item);
+    }
+
+    fn active_key(&mut self, key: Key) {
+        if let Some(c) = &mut self.win().completion {
+            let n = c.items.len();
+            match key {
+                Key::Char('e') | Key::Up => {
+                    c.index = (c.index + n - 1) % n;
+                    return;
+                }
+                Key::Char('f') | Key::Down => {
+                    c.index = (c.index + 1) % n;
+                    return;
+                }
+                Key::Char('d') => return self.accept_completion(),
+                Key::Backspace | Key::Esc => {
+                    self.win().completion = None;
+                    return;
+                }
+                Key::Enter | Key::ForceNewline => {
+                    self.win().completion = None;
+                    return self.win_newline();
+                }
+                _ => self.win().completion = None,
+            }
+        }
+        match key {
+            Key::Char(c) => self.win_insert(c.encode_utf8(&mut [0; 4])),
+            Key::Tab => self.win_insert("\t"),
+            Key::Enter => {
+                if self.at_escape_line() {
+                    self.escape_window();
+                } else {
+                    let items = self.completion_candidates();
+                    if items.is_empty() {
+                        self.win_newline();
+                    } else {
+                        self.win().completion = Some(Completion { items, index: 0 });
+                    }
+                }
+            }
+            Key::ForceNewline => {
+                if self.at_escape_line() {
+                    self.escape_window();
+                } else {
+                    self.win_newline();
+                }
+            }
+            Key::Backspace => {
+                let w = self.win();
+                let Pos { line, col } = w.cur;
+                if col > 0 {
+                    remove_at(&mut w.lines[line], col - 1);
+                    w.cur.col -= 1;
+                } else if line > 0 {
+                    let cur = w.lines.remove(line);
+                    w.cur = Pos::new(line - 1, glen(&w.lines[line - 1]));
+                    w.lines[line - 1].push_str(&cur);
+                }
+            }
+            Key::Delete => {
+                let w = self.win();
+                let Pos { line, col } = w.cur;
+                if col < glen(&w.lines[line]) {
+                    remove_at(&mut w.lines[line], col);
+                } else if line + 1 < w.lines.len() {
+                    let next = w.lines.remove(line + 1);
+                    w.lines[line].push_str(&next);
+                }
+            }
+            Key::Esc => self.enter_waiting(),
+            Key::Left | Key::Ctrl('b') => {
+                let w = self.win();
+                if w.cur.col > 0 {
+                    w.cur.col -= 1;
+                } else if w.cur.line > 0 {
+                    w.cur.line -= 1;
+                    w.cur.col = glen(&w.lines[w.cur.line]);
+                }
+            }
+            Key::Right | Key::Ctrl('f') => {
+                let w = self.win();
+                if w.cur.col < glen(&w.lines[w.cur.line]) {
+                    w.cur.col += 1;
+                } else if w.cur.line + 1 < w.lines.len() {
+                    w.cur = Pos::new(w.cur.line + 1, 0);
+                }
+            }
+            Key::Up | Key::Ctrl('p') => {
+                let w = self.win();
+                if w.cur.line > 0 {
+                    w.cur.line -= 1;
+                    w.cur.col = w.cur.col.min(glen(&w.lines[w.cur.line]));
+                }
+            }
+            Key::Down | Key::Ctrl('n') => {
+                let w = self.win();
+                if w.cur.line + 1 < w.lines.len() {
+                    w.cur.line += 1;
+                    w.cur.col = w.cur.col.min(glen(&w.lines[w.cur.line]));
+                }
+            }
+            Key::Home | Key::Ctrl('a') => self.win().cur.col = 0,
+            Key::End | Key::Ctrl('e') => {
+                let w = self.win();
+                w.cur.col = glen(&w.lines[w.cur.line]);
+            }
+            Key::InputModeToggle => self.text_field_unavailable(),
+            _ => {}
+        }
+    }
+
+    fn text_field_unavailable(&mut self) {
+        self.say(
+            "Text-field input needs a GUI or web frontend; staying in key-code mode",
+            "텍스트 필드 입력은 GUI 또는 웹 환경에서만 지원됩니다. 키 코드 모드를 유지합니다",
+        );
+    }
+
+    fn waiting_key(&mut self, key: Key) {
+        match key {
+            Key::Char('i') => self.finish(Finish::Insert),
+            Key::Char('a') => self.finish(Finish::Append),
+            Key::Char('d') => self.finish(Finish::Discard),
+            Key::Char('f') => {
+                let w = self.win();
+                w.phase = Phase::Searching;
+                w.chain = None;
+                self.chain_step();
+            }
+            Key::Char('r') => self.take_line(),
+            Key::Char('b') => {
+                let l = self.t("Take how many characters", "가져올 글자 수");
+                self.ask(PromptKind::TakeCount, l, "");
+            }
+            Key::Char('s') => {
+                if self.win().is_empty() {
+                    self.say("The window is empty", "창이 비어 있습니다");
+                } else {
+                    let l = self.t("Snippet name", "스니펫 이름");
+                    self.ask(PromptKind::SnippetName, l, "");
+                }
+            }
+            Key::Char('l') => self.open_picker(PickKind::Replace),
+            Key::Char('p') => self.open_picker(PickKind::Append),
+            Key::Char('e') => self.win().phase = Phase::Active,
+            Key::Char('c') => {
+                let l = self.t("Window size: width x rows (width 0 = to the edge)", "창 크기: 너비x줄 수 (너비 0 = 끝까지)");
+                let init = format!("{}x{}", self.config.width, self.config.min_rows);
+                self.ask(PromptKind::WindowSize, l, &init);
+            }
+            Key::Char('D') => {
+                if self.snippets.is_empty() {
+                    self.say("No snippets saved", "저장된 스니펫이 없습니다");
+                } else {
+                    self.menu = Some(SnippetMenu { index: 0 });
+                }
+            }
+            Key::Char('S') => {
+                let l = self.t("Save as file name", "저장할 파일 이름");
+                let init = self.file_name().unwrap_or_default();
+                self.ask(PromptKind::SaveName, l, &init);
+            }
+            Key::Char('q' | 'n' | 'o' | 'Q' | 'N' | 'O') => self.file_command(key),
+            Key::InputModeToggle => self.text_field_unavailable(),
+            _ => {}
+        }
+    }
+
+    /// Unique marker lines, last first.
+    fn marker_lines_desc(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.markers().iter().map(|p| p.line).collect();
         v.dedup();
         v.reverse();
         v
     }
 
-    // ---------------------------------------------------------------- window
-
-    fn open_window(&mut self, from_duplicate: bool) {
-        self.window = Some(Window::new(from_duplicate));
-        self.begin();
-    }
-
-    fn win(&mut self) -> &mut Window {
-        self.window.as_mut().expect("window open")
-    }
-
-    fn finish_window(&mut self) {
-        self.window = None;
-        self.search_highlight = None;
-        self.commit();
-    }
-
-    fn refresh_completion(&mut self) {
-        let items = {
-            let w = self.window.as_ref().expect("window open");
-            let (_, prefix) = w.prefix();
-            if prefix.is_empty() {
-                Vec::new()
-            } else {
-                let mut set = BTreeSet::new();
-                let doc_words = self.doc.lines().iter().flat_map(|l| words(l));
-                let win_words = w.lines.iter().flat_map(|l| words(l));
-                let hist = self.word_history.iter().map(String::as_str);
-                for cand in doc_words.chain(win_words).chain(hist) {
-                    if cand.len() > prefix.len() && cand.starts_with(prefix.as_str()) {
-                        set.insert(cand.to_owned());
+    fn finish(&mut self, how: Finish) {
+        let w = self.window.as_ref().expect("window is open");
+        let text = w.text();
+        let dup = w.from_duplicate;
+        match how {
+            Finish::Insert => {
+                if !text.is_empty() {
+                    let targets = if dup { self.markers() } else { vec![self.cursor] };
+                    for p in targets.into_iter().rev() {
+                        self.apply(Edit::insert(p, text.clone()));
+                    }
+                    if !dup {
+                        let end = advance(self.cursor, &text);
+                        self.cursor = Pos::new(end.line, end.col.saturating_sub(1));
                     }
                 }
-                set.into_iter().take(MAX_COMPLETIONS).collect()
             }
-        };
-        self.win().completion = Completion { items, selected: None };
-    }
-
-    fn enter_waiting(&mut self, drop_current_line: bool) {
-        let w = self.win();
-        if drop_current_line {
-            if w.lines.len() > 1 {
-                w.lines.remove(w.cur.line);
-                let l = w.cur.line.min(w.lines.len() - 1);
-                w.cur = Pos::new(l, glen(&w.lines[l]));
-            } else {
-                w.lines[0].clear();
-                w.cur = Pos::default();
+            Finish::Append => {
+                if !text.is_empty() {
+                    let lines = if dup { self.marker_lines_desc() } else { vec![self.cursor.line] };
+                    for l in lines {
+                        let at = Pos::new(l, self.doc.line_len(l));
+                        self.apply(Edit::insert(at, text.clone()));
+                    }
+                    if !dup {
+                        let end = advance(Pos::new(self.cursor.line, 0), &text);
+                        self.cursor = Pos::new(end.line, usize::MAX);
+                    }
+                }
+            }
+            Finish::Discard => {
+                let lines = if dup { self.marker_lines_desc() } else { vec![self.cursor.line] };
+                for l in lines {
+                    if self.doc.line(l).is_empty() && self.doc.line_count() > 1 {
+                        let e = self.doc.delete_line_edit(l);
+                        self.apply(e);
+                    }
+                }
             }
         }
-        w.phase = Phase::Waiting;
-        w.completion = Completion::default();
-        let found: Vec<String> = w.lines.iter().flat_map(|l| words(l)).map(str::to_owned).collect();
-        self.word_history.extend(found);
+        self.close_window();
     }
 
-    fn on_active(&mut self, key: Key) {
-        let escape = self.config.escape.clone();
-        let w = self.win();
-        let on_escape_line = w.lines[w.cur.line] == escape;
-        let n = w.completion.items.len();
-        match key {
-            Key::Char(c) => {
-                w.insert_char(c);
-                self.refresh_completion();
-            }
-            Key::Enter => {
-                if w.completion.selected.is_none() && on_escape_line {
-                    // Escape pattern wins over completion while nothing is selected.
-                    self.enter_waiting(true);
-                } else if n > 0 {
-                    w.completion.selected = Some(w.completion.selected.map_or(0, |i| (i + 1) % n));
-                } else {
-                    w.newline();
-                }
-            }
-            Key::ForceNewline => {
-                if on_escape_line {
-                    self.enter_waiting(true);
-                } else {
-                    w.newline();
-                    w.completion = Completion::default();
-                }
-            }
-            Key::Tab => {
-                if n > 0 {
-                    w.completion.selected = Some(w.completion.selected.map_or(n - 1, |i| (i + n - 1) % n));
-                }
-            }
-            Key::Backspace => match w.completion.selected {
-                Some(i) => {
-                    let word = w.completion.items[i].clone();
-                    w.accept(&word);
-                    w.completion = Completion::default();
-                }
-                None => {
-                    w.backspace();
-                    self.refresh_completion();
-                }
-            },
-            Key::Esc => {
-                if n > 0 {
-                    w.completion = Completion::default();
-                } else {
-                    self.enter_waiting(false);
-                }
-            }
-            _ => {
-                w.mv(key);
-                w.completion = Completion::default();
-            }
-        }
-    }
-
-    fn on_waiting(&mut self, key: Key) {
-        let from_dup = self.window.as_ref().is_some_and(|w| w.from_duplicate);
-        match key {
-            Key::Char('i') => {
-                let text = self.win().text();
-                if from_dup {
-                    for t in self.duplicate_targets().into_iter().rev() {
-                        self.insert_text(t, &text);
-                    }
-                } else {
-                    self.cursor = self.insert_text(self.cursor, &text);
-                }
-                self.finish_window();
-            }
-            Key::Char('a') => {
-                let text = self.win().text();
-                if from_dup {
-                    for l in self.target_lines_desc() {
-                        let at = self.doc.end_of(l);
-                        self.insert_text(at, &text);
-                    }
-                } else {
-                    let at = self.doc.end_of(self.cursor.line);
-                    self.cursor = self.insert_text(at, &text);
-                }
-                self.finish_window();
-            }
-            Key::Char('f') => {
-                if from_dup {
-                    self.message = Some(self.lang.pick("Search is not available in a duplicate-mode window", "복제 모드 창에서는 검색을 쓸 수 없습니다").into());
-                } else {
-                    self.win().phase = Phase::Searching;
-                    self.search_next();
-                }
-            }
-            Key::Char('r') => self.take_line(from_dup),
-            Key::Char('b') => self.open_prompt(PromptKind::TakeChars, self.lang.pick("Characters to take (K)", "가져올 글자 수 K"), ""),
-            Key::Char('d') => {
-                if from_dup {
-                    for l in self.target_lines_desc() {
-                        if self.doc.line_len(l) == 0 {
-                            self.delete_line(l);
-                        }
-                    }
-                } else if self.doc.line_len(self.cursor.line) == 0 {
-                    self.delete_line(self.cursor.line);
-                }
-                self.finish_window();
-            }
-            Key::Char('s') => self.open_prompt(PromptKind::SnippetSave, self.lang.pick("Snippet name (save)", "스니펫 이름 (저장)"), ""),
-            Key::Char('l') => self.open_prompt(PromptKind::SnippetLoad, self.lang.pick("Snippet name (replace)", "스니펫 이름 (대체)"), ""),
-            Key::Char('p') => self.open_prompt(PromptKind::SnippetAppend, self.lang.pick("Snippet name (append)", "스니펫 이름 (덧붙임)"), ""),
-            Key::Char('e') => self.win().phase = Phase::Active,
-            Key::Char('c') => {
-                let size = format!("{}x{}", self.config.width, self.config.height);
-                self.open_prompt(PromptKind::WindowSize, self.lang.pick("Window size (WxH)", "창 크기 (가로x세로)"), &size);
-            }
-            Key::Char('D') => self.snippet_menu = Some(0),
-            Key::Char('O' | 'N' | 'Q') => self.file_command(key),
-            Key::Char('S') => {
-                let name = self
-                    .path
-                    .as_deref()
-                    .and_then(|p| Path::new(p).file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                self.open_prompt(PromptKind::SaveName, self.lang.pick("File name", "파일 이름"), &name);
-            }
-            _ => {}
-        }
-    }
-
-    fn take_line(&mut self, from_dup: bool) {
-        if from_dup {
-            for l in self.target_lines_desc() {
-                let end = self.doc.end_of(l);
-                self.delete_range(Pos::new(l, 0), end);
+    /// `r`: move the current line into the window (duplicate origin: empty
+    /// the lines at every marker).
+    fn take_line(&mut self) {
+        if self.win().from_duplicate {
+            for l in self.marker_lines_desc() {
+                let t = self.doc.line(l).to_string();
+                self.apply(Edit::delete(Pos::new(l, 0), t));
             }
             return;
         }
         let l = self.cursor.line;
-        let end = self.doc.end_of(l);
-        let text = self.delete_range(Pos::new(l, 0), end);
-        self.cursor = self.clamp(self.cursor);
+        let t = self.doc.line(l).to_string();
+        self.apply(Edit::delete(Pos::new(l, 0), t.clone()));
+        self.cursor.col = 0;
         let w = self.win();
-        if w.is_blank() {
-            w.lines[0] = text;
+        if w.is_empty() {
+            w.lines[0] = t;
         } else {
-            w.lines.push(text);
+            w.lines.push(t);
         }
-        w.cur_to_end();
-    }
-
-    fn take_chars(&mut self, k: usize) {
-        let from_dup = self.window.as_ref().is_some_and(|w| w.from_duplicate);
-        if from_dup {
-            // Per-target ranges, merged where they overlap on a line.
-            let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
-            for t in self.duplicate_targets() {
-                let end = (t.col + k).min(self.doc.line_len(t.line));
-                let overlaps = matches!(ranges.last(), Some(&(l, _, e)) if l == t.line && t.col <= e);
-                if overlaps {
-                    let last = ranges.last_mut().expect("checked");
-                    last.2 = last.2.max(end);
-                } else {
-                    ranges.push((t.line, t.col, end));
-                }
-            }
-            for (l, a, b) in ranges.into_iter().rev() {
-                self.delete_range(Pos::new(l, a), Pos::new(l, b));
-            }
-            return;
-        }
-        let a = self.cursor;
-        let b = Pos::new(a.line, (a.col + k).min(self.doc.line_len(a.line)));
-        let text = self.delete_range(a, b);
-        self.cursor = self.clamp(self.cursor);
-        let w = self.win();
         let last = w.lines.len() - 1;
-        w.lines[last].push_str(&text);
-        w.cur_to_end();
+        w.cur = Pos::new(last, glen(&w.lines[last]));
+        w.grow();
     }
 
-    fn on_searching(&mut self, key: Key) {
-        match key {
-            Key::Char('f') => self.search_next(),
-            Key::Char('F') | Key::Esc => {
-                let w = self.win();
-                w.phase = Phase::Waiting;
-                w.search = None;
-                self.search_highlight = None;
+    /// `b`: move `k` characters starting at the cursor to the end of the
+    /// window (duplicate origin: delete them at every marker).
+    fn take_chars(&mut self, k: usize) {
+        let dup = self.win().from_duplicate;
+        let targets = if dup { self.markers() } else { vec![self.cursor] };
+        let mut taken = String::new();
+        for p in targets.into_iter().rev() {
+            let line = self.doc.line(p.line);
+            let t = gslice(line, p.col, p.col + k).to_string();
+            if !t.is_empty() {
+                taken = t.clone();
+                self.apply(Edit::delete(p, t));
             }
-            _ => {
-                if let Some(m) = motion_of(key) {
-                    self.do_motion(m);
-                    self.win().search = None;
-                    self.search_highlight = None;
+        }
+        if !dup {
+            let w = self.win();
+            let last = w.lines.len() - 1;
+            w.lines[last].push_str(&taken);
+            w.cur = Pos::new(last, glen(&w.lines[last]));
+            self.clamp_cursor();
+        }
+    }
+
+    fn open_picker(&mut self, kind: PickKind) {
+        if self.snippets.is_empty() {
+            self.say("No snippets saved", "저장된 스니펫이 없습니다");
+        } else {
+            self.picker = Some(Picker { kind, filter: String::new(), index: 0 });
+        }
+    }
+
+    fn picker_key(&mut self, key: Key) {
+        let n = self.picker_names().len();
+        let p = self.picker.as_mut().expect("picker is open");
+        match key {
+            Key::Left | Key::Up | Key::Ctrl('p') => {
+                if n > 0 {
+                    p.index = (p.index + n - 1) % n;
                 }
             }
-        }
-    }
-
-    /// First word starting at or after `p`.
-    fn next_word_from(&self, p: Pos) -> Option<(Pos, Pos, String)> {
-        (p.line..self.doc.line_count()).find_map(|l| {
-            word_spans(self.doc.line(l))
-                .into_iter()
-                .find(|(s, _, _)| l > p.line || *s >= p.col)
-                .map(|(s, e, w)| (Pos::new(l, s), Pos::new(l, e), w.to_owned()))
-        })
-    }
-
-    /// First occurrence of `word` starting strictly after `p`.
-    fn find_word_after(&self, p: Pos, word: &str) -> Option<(Pos, Pos)> {
-        (p.line..self.doc.line_count()).find_map(|l| {
-            word_spans(self.doc.line(l))
-                .into_iter()
-                .find(|(s, _, w)| (l > p.line || *s > p.col) && *w == word)
-                .map(|(s, e, _)| (Pos::new(l, s), Pos::new(l, e)))
-        })
-    }
-
-    fn search_next(&mut self) {
-        let (pattern, state) = {
-            let w = self.window.as_ref().expect("window open");
-            let pattern: Vec<String> = words(&w.text()).map(str::to_owned).collect();
-            (pattern, w.search.clone())
-        };
-        if pattern.is_empty() {
-            self.message = Some(self.lang.pick("The window has no words to search for", "창에 검색할 단어가 없습니다").into());
-            return;
-        }
-        let found = match state {
-            Some(st) => {
-                let chained = (st.matched < pattern.len())
-                    .then(|| self.next_word_from(st.end))
-                    .flatten()
-                    .filter(|(_, _, w)| *w == pattern[st.matched]);
-                match chained {
-                    Some((s, e, _)) => Some((st.matched + 1, st.phrase_start, s, e)),
-                    None => self.find_word_after(st.start, &pattern[0]).map(|(s, e)| (1, s, s, e)),
+            Key::Right | Key::Down | Key::Ctrl('n') | Key::Tab => {
+                if n > 0 {
+                    p.index = (p.index + 1) % n;
                 }
             }
-            None => self.find_word_after(self.cursor, &pattern[0]).map(|(s, e)| (1, s, s, e)),
-        };
-        match found {
-            Some((matched, phrase_start, start, end)) => {
-                self.cursor = start;
-                self.search_highlight = Some((phrase_start, end));
-                self.message = Some(self.lang.pick(format!("Matched {matched}/{} words", pattern.len()), format!("일치 {matched}/{} 단어", pattern.len())));
-                self.win().search = Some(SearchState { matched, phrase_start, start, end });
-            }
-            None => self.message = Some(self.lang.pick("No more matches (search does not wrap)", "더 찾을 수 없습니다 (처음으로 돌아가지 않음)").into()),
-        }
-    }
-
-    // ---------------------------------------------------------------- prompt
-
-    fn open_prompt(&mut self, kind: PromptKind, label: &str, input: &str) {
-        self.prompt = Some(Prompt { kind, label: label.into(), input: input.into() });
-    }
-
-    fn on_prompt(&mut self, key: Key) {
-        let p = self.prompt.as_mut().expect("prompt open");
-        match key {
-            Key::Char(c) => p.input.push(c),
             Key::Backspace => {
-                p.input.pop();
+                p.filter.pop();
+                p.index = 0;
             }
-            Key::Esc => self.prompt = None,
-            Key::Enter | Key::ForceNewline => {
-                let p = self.prompt.take().expect("prompt open");
-                self.submit_prompt(p.kind, p.input);
+            Key::Char(c) => {
+                p.filter.push(c);
+                p.index = 0;
             }
+            Key::Esc => self.picker = None,
+            Key::Enter => {
+                let names = self.picker_names();
+                let p = self.picker.take().expect("picker is open");
+                let Some(name) = names.get(p.index) else {
+                    return self.say("No snippet matches", "일치하는 스니펫이 없습니다");
+                };
+                let text = self.snippets[name].clone();
+                let w = self.win();
+                match p.kind {
+                    PickKind::Replace => w.set_text(&text),
+                    PickKind::Append => {
+                        let t = w.text() + &text;
+                        w.set_text(&t);
+                    }
+                }
+            }
+            Key::InputModeToggle => self.text_field_unavailable(),
             _ => {}
         }
     }
 
-    fn submit_prompt(&mut self, kind: PromptKind, raw: String) {
-        let s = raw.trim().to_owned();
-        let replace_window = kind == PromptKind::SnippetLoad;
-        match kind {
-            PromptKind::Repeat => {
-                let n = if s.is_empty() { Some(1) } else { s.parse::<usize>().ok() };
-                match (n, self.last_motion) {
-                    (None, _) => self.message = Some(self.lang.pick("The count must be a number", "횟수는 숫자여야 합니다").into()),
-                    (_, None) => self.message = Some(self.lang.pick("No navigation to repeat yet", "반복할 내비게이션 동작이 없습니다").into()),
-                    (Some(n), Some(m)) => {
-                        for _ in 0..n.min(MAX_REPEAT) {
-                            let before = self.cursor;
-                            self.do_motion(m);
-                            if self.cursor == before {
-                                break;
-                            }
+    fn menu_key(&mut self, key: Key) {
+        let n = self.snippets.len();
+        let m = self.menu.as_mut().expect("menu is open");
+        match key {
+            Key::Char('j') | Key::Down => m.index = (m.index + 1).min(n.saturating_sub(1)),
+            Key::Char('k') | Key::Up => m.index = m.index.saturating_sub(1),
+            Key::Char('x' | 'd') => {
+                let idx = m.index;
+                if let Some(name) = self.snippets.keys().nth(idx).cloned() {
+                    self.snippets.remove(&name);
+                    if let Err(e) = self.storage.save_snippets(&self.snippets) {
+                        self.message = Some(e);
+                    } else {
+                        self.message = Some(format!("{} {name}", self.t("Deleted snippet", "스니펫 삭제:")));
+                    }
+                }
+                if self.snippets.is_empty() {
+                    self.menu = None;
+                } else if let Some(m) = &mut self.menu {
+                    m.index = m.index.min(self.snippets.len() - 1);
+                }
+            }
+            Key::Char('q') | Key::Esc => self.menu = None,
+            _ => {}
+        }
+    }
+
+    fn prompt_key(&mut self, key: Key) {
+        let p = self.prompt.as_mut().expect("prompt is open");
+        match key {
+            Key::Char(c) => {
+                insert_at(&mut p.input, p.cur, c.encode_utf8(&mut [0; 4]));
+                p.cur += 1;
+            }
+            Key::Tab => {}
+            Key::Backspace => {
+                if p.cur > 0 {
+                    remove_at(&mut p.input, p.cur - 1);
+                    p.cur -= 1;
+                }
+            }
+            Key::Delete => {
+                if p.cur < glen(&p.input) {
+                    remove_at(&mut p.input, p.cur);
+                }
+            }
+            Key::Left | Key::Ctrl('b') => p.cur = p.cur.saturating_sub(1),
+            Key::Right | Key::Ctrl('f') => p.cur = (p.cur + 1).min(glen(&p.input)),
+            Key::Home | Key::Ctrl('a') => p.cur = 0,
+            Key::End | Key::Ctrl('e') => p.cur = glen(&p.input),
+            Key::Esc => self.prompt = None,
+            Key::Enter | Key::ForceNewline => {
+                let p = self.prompt.take().expect("prompt is open");
+                self.submit(p);
+            }
+            Key::InputModeToggle => self.text_field_unavailable(),
+            _ => {}
+        }
+    }
+
+    fn submit(&mut self, p: Prompt) {
+        let input = p.input.trim().to_string();
+        let bad_number = |s: &mut Self| s.say("Enter a positive number", "양의 정수를 입력하세요");
+        match p.kind.clone() {
+            PromptKind::RepeatCount => match input.parse::<usize>() {
+                Ok(n) if n > 0 => {
+                    if let Some(m) = self.last_move {
+                        for _ in 0..n.min(1_000_000) {
+                            self.do_move(m);
                         }
                     }
                 }
-            }
-            PromptKind::TakeChars => match s.parse::<usize>() {
-                Ok(k) if k > 0 => self.take_chars(k),
-                _ => self.message = Some(self.lang.pick("K must be a number of at least 1", "K는 1 이상의 숫자여야 합니다").into()),
+                _ => bad_number(self),
             },
-            PromptKind::SnippetSave => {
-                if s.is_empty() {
-                    self.message = Some(self.lang.pick("The name is empty", "이름이 비어 있습니다").into());
-                    return;
+            PromptKind::OpenPath => {
+                if !input.is_empty() {
+                    self.open(&input);
+                }
+            }
+            PromptKind::TakeCount => match input.parse::<usize>() {
+                Ok(n) if n > 0 => self.take_chars(n),
+                _ => bad_number(self),
+            },
+            PromptKind::SnippetName => {
+                if input.is_empty() {
+                    return self.say("A snippet needs a name", "스니펫 이름이 필요합니다");
                 }
                 let text = self.win().text();
-                self.snippets.insert(s.clone(), text);
-                self.persist_snippets(self.lang.pick(format!("Snippet '{s}' saved"), format!("스니펫 '{s}' 저장됨")));
+                self.snippets.insert(input.clone(), text);
+                match self.storage.save_snippets(&self.snippets) {
+                    Ok(()) => self.message = Some(format!("{} {input}", self.t("Saved snippet", "스니펫 저장:"))),
+                    Err(e) => self.message = Some(e),
+                }
             }
-            PromptKind::SnippetLoad | PromptKind::SnippetAppend => match self.snippets.get(&s).cloned() {
-                Some(text) => {
-                    let w = self.win();
-                    if replace_window {
-                        w.set_text(&text);
-                    } else {
-                        w.append_lines(&text);
+            PromptKind::WindowSize => {
+                let mut parts = input.splitn(2, ['x', 'X', '*', ' ']);
+                let w = parts.next().unwrap_or("").trim().parse::<usize>();
+                let h = parts.next().map(|h| h.trim().parse::<usize>());
+                match (w, h) {
+                    (Ok(w), None) => self.config.width = w,
+                    (Ok(w), Some(Ok(h))) if h > 0 => {
+                        self.config.width = w;
+                        self.config.min_rows = h;
+                    }
+                    _ => {
+                        return self.say("Use WIDTHxROWS, e.g. 40x2", "너비x줄 수 형식으로 입력하세요 (예: 40x2)");
                     }
                 }
-                None => self.message = Some(self.lang.pick(format!("No snippet named '{s}'"), format!("스니펫 '{s}'이(가) 없습니다"))),
-            },
-            PromptKind::SaveName => {
-                if s.is_empty() {
-                    self.message = Some(self.lang.pick("The file name is empty", "파일 이름이 비어 있습니다").into());
-                    return;
+                let rows = self.config.min_rows;
+                if let Some(w) = &mut self.window {
+                    w.rows = w.rows.max(rows);
                 }
-                let current = self.path.clone();
-                let same = current
-                    .as_deref()
-                    .and_then(|p| Path::new(p).file_name())
-                    .is_some_and(|n| n.to_string_lossy() == s);
-                match current {
-                    Some(p) if same => self.save_to(p),
-                    _ => {
-                        let dir = current
+                let l = self.t("Escape pattern", "이스케이프 패턴");
+                let init = self.config.escape.clone();
+                self.ask(PromptKind::EscapePattern, l, &init);
+            }
+            PromptKind::EscapePattern => {
+                // Keep the pattern exactly as typed (only the outer prompt
+                // trimming applies), but it must not be empty.
+                if input.is_empty() {
+                    return self.say("The escape pattern cannot be empty", "이스케이프 패턴은 비울 수 없습니다");
+                }
+                self.config.escape = input.clone();
+                self.message = Some(format!("{} '{input}'", self.t("Escape pattern:", "이스케이프 패턴:")));
+            }
+            PromptKind::SaveName => {
+                if input.is_empty() {
+                    return self.say("A file name is needed", "파일 이름이 필요합니다");
+                }
+                match self.path.clone() {
+                    Some(path) if self.file_name().as_deref() == Some(input.as_str()) => self.write_to(path),
+                    path => {
+                        let dir = path
                             .as_deref()
                             .and_then(|p| Path::new(p).parent())
                             .map(|d| d.to_string_lossy().into_owned())
                             .filter(|d| !d.is_empty())
                             .unwrap_or_else(|| ".".into());
-                        self.open_prompt(PromptKind::SaveDir { name: s }, self.lang.pick("Directory to save in", "저장할 경로 (디렉터리)"), &dir);
+                        let l = self.t("Save in directory", "저장할 디렉터리");
+                        self.ask(PromptKind::SaveDir(input), l, &dir);
                     }
                 }
             }
-            PromptKind::SaveDir { name } => {
-                let dir = if s.is_empty() { "." } else { s.as_str() };
-                let full = Path::new(dir).join(&name).to_string_lossy().into_owned();
-                self.save_to(full);
-            }
-            PromptKind::WindowSize => {
-                let parsed = s.split_once(['x', 'X', '*']).and_then(|(w, h)| {
-                    Some((w.trim().parse::<u16>().ok()?, h.trim().parse::<u16>().ok()?))
-                });
-                match parsed {
-                    Some((w, h)) if (4..=500).contains(&w) && (1..=200).contains(&h) => {
-                        self.config.width = w;
-                        self.config.height = h;
-                        let esc = self.config.escape.clone();
-                        self.open_prompt(PromptKind::WindowEscape, self.lang.pick("Escape pattern", "이스케이프 패턴"), &esc);
-                    }
-                    _ => self.message = Some(self.lang.pick("Format: WxH (e.g. 40x8)", "형식: 가로x세로 (예: 40x8)").into()),
-                }
-            }
-            PromptKind::OpenPath => {
-                if s.is_empty() {
-                    self.message = Some(self.lang.pick("The path is empty", "경로가 비어 있습니다").into());
+            PromptKind::SaveDir(name) => {
+                let full = if input.is_empty() {
+                    name
+                } else {
+                    Path::new(&input).join(&name).to_string_lossy().into_owned()
+                };
+                if self.storage.exists(&full) && p.confirm.as_deref() != Some(full.as_str()) {
+                    self.message = Some(match self.lang {
+                        Lang::En => format!("{full} exists. Press Enter again to overwrite it."),
+                        Lang::Ko => format!("{full} 파일이 이미 있습니다. 덮어쓰려면 Enter를 한 번 더 누르세요."),
+                    });
+                    self.prompt = Some(Prompt { confirm: Some(full), ..p });
                     return;
                 }
-                match self.storage.read_file(&s) {
-                    Ok(text) => {
-                        self.load_document(Document::parse(&text), Some(s.clone()));
-                        self.message = Some(self.lang.pick(format!("Opened {s}"), format!("열림: {s}")));
+                self.write_to(full);
+            }
+        }
+    }
+
+    // ----- chain search -----
+
+    /// First word starting at or after `from`.
+    fn next_word_from(&self, from: Pos) -> Option<(Pos, Pos)> {
+        for l in from.line..self.doc.line_count() {
+            for (a, b) in word_spans(self.doc.line(l)) {
+                if l > from.line || a >= from.col {
+                    return Some((Pos::new(l, a), Pos::new(l, b)));
+                }
+            }
+        }
+        None
+    }
+
+    fn find_word(&self, word: &str, from: Pos) -> Option<(Pos, Pos)> {
+        for l in from.line..self.doc.line_count() {
+            let line = self.doc.line(l);
+            for (a, b) in word_spans(line) {
+                if (l > from.line || a >= from.col) && gslice(line, a, b) == word {
+                    return Some((Pos::new(l, a), Pos::new(l, b)));
+                }
+            }
+        }
+        None
+    }
+
+    fn chain_step(&mut self) {
+        let w = self.window.as_ref().expect("window is open");
+        let ww: Vec<String> = words(&w.text()).into_iter().map(str::to_string).collect();
+        if ww.is_empty() {
+            return self.say("The window has no words to search for", "창에 검색할 단어가 없습니다");
+        }
+        let from = match w.chain.clone().filter(|c| c.at == self.cursor) {
+            Some(mut ch) => {
+                let last_end = ch.hits.last().expect("chain has a hit").1;
+                if ch.word + 1 < ww.len() {
+                    if let Some((s, e)) = self.next_word_from(last_end) {
+                        if self.doc.text_between(s, e) == ww[ch.word + 1] {
+                            ch.hits.push((s, e));
+                            ch.word += 1;
+                            ch.at = s;
+                            self.cursor = s;
+                            self.want_col = s.col;
+                            self.win().chain = Some(ch);
+                            return;
+                        }
                     }
-                    Err(e) => self.message = Some(self.lang.pick(format!("Could not open {s}: {e}"), format!("열기 실패: {s}: {e}"))),
                 }
+                last_end
             }
-            PromptKind::WindowEscape => {
-                if raw.is_empty() {
-                    self.message = Some(self.lang.pick("The escape pattern cannot be empty", "이스케이프 패턴은 비어 있을 수 없습니다").into());
-                } else {
-                    self.config.escape = raw;
-                }
-            }
-        }
-    }
-
-    /// True when it is fine to drop unsaved changes now; otherwise arms `key`
-    /// so that pressing it once more goes ahead.
-    fn guard_discard(&mut self, key: Key, what_en: &str, what_ko: &str) -> bool {
-        if !self.dirty || self.prev_armed == Some(key) {
-            return true;
-        }
-        self.armed = Some(key);
-        self.message = Some(self.lang.pick(
-            format!("Unsaved changes. Press again to {what_en}."),
-            format!("저장하지 않은 변경이 있습니다. {what_ko}하려면 한 번 더 누르세요"),
-        ));
-        false
-    }
-
-    /// shift-o (open), shift-n (new scratch buffer), shift-q (quit).
-    fn file_command(&mut self, key: Key) {
-        match key {
-            Key::Char('Q') if self.guard_discard(key, "quit", "종료") => self.quit = true,
-            Key::Char('N') if self.guard_discard(key, "start a new file", "새 파일을 시작") => {
-                self.load_document(Document::default(), None);
-                self.message = Some(self.lang.pick("New scratch buffer", "새 스크래치 버퍼").into());
-            }
-            Key::Char('O') if self.guard_discard(key, "open another file", "다른 파일을 열") => {
-                let dir = self
-                    .path
-                    .as_deref()
-                    .and_then(|p| Path::new(p).parent())
-                    .map(|d| d.to_string_lossy().into_owned())
-                    .filter(|d| !d.is_empty())
-                    .map(|d| format!("{d}{}", std::path::MAIN_SEPARATOR))
-                    .unwrap_or_default();
-                self.open_prompt(PromptKind::OpenPath, self.lang.pick("File path to open", "열 파일 경로"), &dir);
-            }
-            _ => {}
-        }
-    }
-
-    /// Replace the whole editing session with `doc`.
-    fn load_document(&mut self, doc: Document, path: Option<String>) {
-        self.doc = doc;
-        self.path = path;
-        self.cursor = Pos::default();
-        self.dirty = false;
-        self.mode = Mode::Navigate;
-        self.window = None;
-        self.prompt = None;
-        self.snippet_menu = None;
-        self.delete_marks.clear();
-        self.dup = DupMarkers::default();
-        self.search_highlight = None;
-        self.goal_col = None;
-        self.history = History::default();
-        self.pending.clear();
-        self.doc_version += 1;
-    }
-
-    fn persist_snippets(&mut self, ok: String) {
-        self.message = Some(match self.storage.save_snippets(&self.snippets) {
-            Ok(()) => ok,
-            Err(e) => self.lang.pick(format!("Could not save snippets: {e}"), format!("스니펫 저장 실패: {e}")),
-        });
-    }
-
-    fn save_to(&mut self, path: String) {
-        let contents = self.doc.serialize();
-        match self.storage.write_file(&path, &contents) {
-            Ok(()) => {
-                self.message = Some(self.lang.pick(format!("Saved {path}"), format!("저장됨: {path}")));
-                self.path = Some(path);
-                self.dirty = false;
-            }
-            Err(e) => self.message = Some(self.lang.pick(format!("Could not save: {e}"), format!("저장 실패: {e}"))),
-        }
-    }
-
-    fn on_snippet_menu(&mut self, key: Key) {
-        let n = self.snippets.len();
-        let sel = self.snippet_menu.unwrap_or(0);
-        match key {
-            Key::Char('j') | Key::Down => self.snippet_menu = Some((sel + 1).min(n.saturating_sub(1))),
-            Key::Char('k') | Key::Up => self.snippet_menu = Some(sel.saturating_sub(1)),
-            Key::Char('x') => {
-                if let Some(name) = self.snippets.keys().nth(sel).cloned() {
-                    self.snippets.remove(&name);
-                    self.snippet_menu = Some(sel.min(self.snippets.len().saturating_sub(1)));
-                    self.persist_snippets(self.lang.pick(format!("Snippet '{name}' deleted"), format!("스니펫 '{name}' 삭제됨")));
-                }
-            }
-            Key::Char('q') | Key::Esc => self.snippet_menu = None,
-            _ => {}
-        }
-    }
-
-    // ------------------------------------------------------------ button bar
-
-    /// Keybindings usable in the current state, for the button bar.
-    pub fn bar_items(&self) -> Vec<BarItem> {
-        const fn k(label: &'static str, key: Key) -> BarItem {
-            BarItem { label, action: BarAction::Key(key), enabled: true }
-        }
-        let nav = [
-            k("h", Key::Char('h')),
-            k("j", Key::Char('j')),
-            k("k", Key::Char('k')),
-            k("l", Key::Char('l')),
-            k("0", Key::Char('0')),
-            k("-", Key::Char('-')),
-        ];
-        let mut v: Vec<BarItem> = match self.ui_state() {
-            UiState::Navigate => vec![
-                k("w", Key::Char('w')),
-                k("e", Key::Char('e')),
-                k("r", Key::Char('r')),
-                k("d", Key::Char('d')),
-                k("m", Key::Char('m')),
-                k("u", Key::Char('u')),
-                k("shift-u", Key::Char('U')),
-                k("shift-o", Key::Char('O')),
-                k("shift-n", Key::Char('N')),
-                k("shift-q", Key::Char('Q')),
-            ],
-            UiState::WindowWaiting => {
-                let from_dup = self.window.as_ref().is_some_and(|w| w.from_duplicate);
-                let mut f = k("f", Key::Char('f'));
-                f.enabled = !from_dup;
-                vec![
-                    k("i", Key::Char('i')),
-                    k("a", Key::Char('a')),
-                    f,
-                    k("r", Key::Char('r')),
-                    k("b", Key::Char('b')),
-                    k("d", Key::Char('d')),
-                    k("s", Key::Char('s')),
-                    k("p", Key::Char('p')),
-                    k("e", Key::Char('e')),
-                    k("c", Key::Char('c')),
-                    k("l", Key::Char('l')),
-                    // Only the shifted forms are bound, so these buttons send them
-                    // directly; plain q/n/o keys stay unbound to avoid accidents.
-                    k("q", Key::Char('Q')),
-                    k("n", Key::Char('N')),
-                    k("o", Key::Char('O')),
-                    BarItem { label: "shift", action: BarAction::ShiftLatch, enabled: true },
-                ]
-            }
-            UiState::WindowSearching => vec![k("f", Key::Char('f')), k("shift-f", Key::Char('F'))],
-            UiState::WindowActive | UiState::Prompt => vec![
-                BarItem { label: self.lang.pick("key/text", "키코드/텍스트필드"), action: BarAction::InputModeToggle, enabled: false },
-                k("tab", Key::Tab),
-                k("enter", Key::Enter),
-                k("mod-enter", Key::ForceNewline),
-                k("backspace", Key::Backspace),
-                k("esc", Key::Esc),
-                k("←", Key::Left),
-                k("↓", Key::Down),
-                k("↑", Key::Up),
-                k("→", Key::Right),
-                k("ctrl-a", Key::Ctrl('a')),
-                k("ctrl-e", Key::Ctrl('e')),
-            ],
-            UiState::Delete => vec![
-                k("x", Key::Char('x')),
-                k("d", Key::Char('d')),
-                k("q", Key::Char('q')),
-                k("enter", Key::Enter),
-            ],
-            UiState::Duplicate => {
-                let mut w = k("w", Key::Char('w'));
-                w.enabled = !self.duplicate_targets().is_empty();
-                vec![
-                    k("r", Key::Char('r')),
-                    k("s", Key::Char('s')),
-                    k("d", Key::Char('d')),
-                    w,
-                    k("q", Key::Char('q')),
-                ]
-            }
-            UiState::SnippetMenu => vec![
-                k("j", Key::Char('j')),
-                k("k", Key::Char('k')),
-                k(self.lang.pick("x delete", "x 삭제"), Key::Char('x')),
-                k("q", Key::Char('q')),
-            ],
+            None => Pos::new(self.cursor.line, self.cursor.col + 1),
         };
-        if matches!(
-            self.ui_state(),
-            UiState::Navigate | UiState::Delete | UiState::Duplicate | UiState::WindowSearching
-        ) {
-            v.extend(nav);
+        match self.find_word(&ww[0], from) {
+            Some((s, e)) => {
+                self.cursor = s;
+                self.want_col = s.col;
+                self.win().chain = Some(Chain { hits: vec![(s, e)], word: 0, at: s });
+            }
+            None => {
+                self.message = Some(match self.lang {
+                    Lang::En => format!("'{}' not found below (search does not wrap)", ww[0]),
+                    Lang::Ko => format!("아래에서 '{}'를 찾지 못했습니다 (처음으로 돌아가지 않음)", ww[0]),
+                });
+            }
+        }
+    }
+
+    fn search_key(&mut self, key: Key) {
+        if let Some(m) = move_of(key) {
+            return self.do_move(m);
+        }
+        match key {
+            Key::Char('f') => self.chain_step(),
+            Key::Char('F') | Key::Esc => {
+                let c = self.cursor;
+                let w = self.win();
+                w.anchor = c;
+                w.phase = Phase::Waiting;
+                w.chain = None;
+            }
+            _ => {}
+        }
+    }
+
+    // ----- button bar -----
+
+    /// Every key usable in the current state, as `(key : description)` items.
+    pub fn bar_items(&self) -> Vec<BarItem> {
+        let mut v: Vec<BarItem> = Vec::new();
+        let mut it = |key: &str, en: &str, ko: &str, send: Option<Key>| {
+            v.push(BarItem { key: key.to_string(), desc: self.lang.pick(en, ko).to_string(), send });
+        };
+        let c = |ch: char| Some(Key::Char(ch));
+        let nav = |it: &mut AddItem| {
+            it("h", "left", "왼쪽", c('h'));
+            it("j", "down", "아래", c('j'));
+            it("k", "up", "위", c('k'));
+            it("l", "right", "오른쪽", c('l'));
+            it("0", "first char", "첫 글자", c('0'));
+            it("-", "last char", "끝 글자", c('-'));
+            it("←↓↑→", "move", "이동", None);
+        };
+        let input_mode = |it: &mut AddItem| {
+            it("F2", "key code mode (text field: GUI/web only)", "키 코드 (텍스트 필드: GUI/웹 전용)", Some(Key::InputModeToggle));
+        };
+        if self.menu.is_some() {
+            it("j/↓", "next", "다음", c('j'));
+            it("k/↑", "previous", "이전", c('k'));
+            it("x/d", "delete snippet", "스니펫 삭제", c('x'));
+            it("q/esc", "close", "닫기", c('q'));
+            return v;
+        }
+        if self.picker.is_some() {
+            input_mode(&mut it);
+            it("←/↑/^p", "previous", "이전", Some(Key::Left));
+            it("→/↓/^n/tab", "next", "다음", Some(Key::Right));
+            it("text", "filter", "필터", None);
+            it("backspace", "erase filter", "필터 지우기", Some(Key::Backspace));
+            it("enter", "choose", "선택", Some(Key::Enter));
+            it("esc", "cancel", "취소", Some(Key::Esc));
+            return v;
+        }
+        if self.prompt.is_some() {
+            input_mode(&mut it);
+            it("enter", "confirm", "확인", Some(Key::Enter));
+            it("esc", "cancel", "취소", Some(Key::Esc));
+            it("backspace", "erase", "지우기", Some(Key::Backspace));
+            it("←/→", "move", "이동", None);
+            it("ctrl-a", "line start", "줄 처음", Some(Key::Ctrl('a')));
+            it("ctrl-e", "line end", "줄 끝", Some(Key::Ctrl('e')));
+            return v;
+        }
+        if let Some(w) = &self.window {
+            match w.phase {
+                Phase::Active if w.completion.is_some() => {
+                    it("e/↑", "previous", "이전 항목", c('e'));
+                    it("f/↓", "next", "다음 항목", c('f'));
+                    it("d", "insert", "입력", c('d'));
+                    it("backspace", "leave list", "목록 나가기", Some(Key::Backspace));
+                    it("enter", "leave + newline", "나가기 + 줄바꿈", Some(Key::Enter));
+                    it("mod-enter", "newline", "줄바꿈", Some(Key::ForceNewline));
+                }
+                Phase::Active => {
+                    input_mode(&mut it);
+                    it("tab", "tab", "탭", Some(Key::Tab));
+                    let enter = match self.lang {
+                        Lang::En => format!("complete / newline; escape line '{}'", self.config.escape),
+                        Lang::Ko => format!("자동완성 / 줄바꿈; 이스케이프 줄 '{}'", self.config.escape),
+                    };
+                    it("enter", &enter, &enter, Some(Key::Enter));
+                    it("mod-enter", "newline, no completion", "자동완성 없이 줄바꿈", Some(Key::ForceNewline));
+                    it("backspace", "erase", "지우기", Some(Key::Backspace));
+                    it("esc", "stop typing", "입력 끝내기", Some(Key::Esc));
+                    it("←↓↑→", "move", "이동", None);
+                    it("ctrl-a", "line start", "줄 처음", Some(Key::Ctrl('a')));
+                    it("ctrl-e", "line end", "줄 끝", Some(Key::Ctrl('e')));
+                    it("ctrl-p", "previous line", "이전 행", Some(Key::Ctrl('p')));
+                    it("ctrl-n", "next line", "다음 행", Some(Key::Ctrl('n')));
+                    it("ctrl-b", "previous column", "이전 열", Some(Key::Ctrl('b')));
+                    it("ctrl-f", "next column", "다음 열", Some(Key::Ctrl('f')));
+                    return v;
+                }
+                Phase::Waiting => {
+                    it("i", "insert at cursor", "커서 위치에 삽입", c('i'));
+                    it("a", "append to line", "줄 끝에 추가", c('a'));
+                    it("f", "chain search", "연쇄 검색", c('f'));
+                    it("r", "take line", "줄 가져오기", c('r'));
+                    it("b", "take chars", "글자 가져오기", c('b'));
+                    it("d", "discard", "폐기", c('d'));
+                    it("s", "save snippet", "스니펫 저장", c('s'));
+                    it("p", "append snippet", "스니펫 덧붙이기", c('p'));
+                    it("e", "edit again", "다시 편집", c('e'));
+                    it("c", "window settings", "창 설정", c('c'));
+                    it("l", "load snippet", "스니펫으로 대체", c('l'));
+                    it("q", "quit", "종료", c('q'));
+                    it("n", "new file", "새 파일", c('n'));
+                    it("o", "open file", "파일 열기", c('o'));
+                    it("D", "snippet menu", "스니펫 메뉴", c('D'));
+                    it("S", "save file", "파일 저장", c('S'));
+                    let shift = if self.shift { "shift ●" } else { "shift" };
+                    it(shift, "one-shot shift", "1회 shift", Some(Key::ShiftToggle));
+                    input_mode(&mut it);
+                }
+                Phase::Searching => {
+                    it("f", "next match", "다음 검색", c('f'));
+                    it("F/esc", "show window here", "여기에 창 표시", c('F'));
+                    nav(&mut it);
+                }
+            }
+            return v;
+        }
+        match self.mode {
+            Mode::Navigate => {
+                it("w", "window", "창", c('w'));
+                it("e", "wrap", "줄 바꿈", c('e'));
+                it("r", "repeat move", "이동 반복", c('r'));
+                it("d", "delete mode", "삭제 모드", c('d'));
+                it("m", "duplicate mode", "복제 모드", c('m'));
+                it("u", "undo", "실행 취소", c('u'));
+                it("U", "redo", "다시 실행", c('U'));
+                nav(&mut it);
+                it("O", "open", "열기", c('O'));
+                it("N", "new", "새로 만들기", c('N'));
+                it("Q", "quit", "종료", c('Q'));
+            }
+            Mode::Delete => {
+                it("x/d", "mark line", "줄 표시", c('x'));
+                it("enter", "delete marked", "표시한 줄 삭제", Some(Key::Enter));
+                it("q", "back", "돌아가기", c('q'));
+                nav(&mut it);
+            }
+            Mode::Duplicate => {
+                it("r", "cursor marker", "커서 마커", c('r'));
+                it("s", "src marker", "src 마커", c('s'));
+                it("d", "dst marker", "dst 마커", c('d'));
+                it("w", "window", "창", c('w'));
+                it("q", "back", "돌아가기", c('q'));
+                nav(&mut it);
+            }
         }
         v
     }

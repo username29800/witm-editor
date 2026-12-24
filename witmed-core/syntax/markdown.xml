@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- witmed syntax definition: Markdown. -->
-<syntax name="Markdown" extensions="md markdown mkd">
-  <region class="string" start="```" end="```" multiline="true"/>
-  <pattern class="heading" regex="^#{1,6}\s.*"/>
+<syntax name="Markdown" extensions="md markdown mdown mkd">
+  <region class="code" start="```" end="```" multiline="true"/>
+  <region class="code" start="~~~" end="~~~" multiline="true"/>
+  <region class="comment" start="&lt;!--" end="--&gt;" multiline="true"/>
+  <pattern class="heading" regex="^#{1,6}(\s.*)?$"/>
   <pattern class="comment" regex="^\s*&gt;.*"/>
-  <pattern class="keyword" regex="^\s*([-*+]|[0-9]+\.)\s"/>
-  <region class="string" start="`" end="`"/>
-  <pattern class="emphasis" regex="\*\*[^*]+\*\*|__[^_]+__"/>
-  <pattern class="link" regex="!?\[[^\]]*\]\([^)]*\)"/>
+  <pattern class="keyword" regex="^\s*([-*+]|[0-9]+[.)])\s"/>
+  <region class="code" start="`" end="`"/>
+  <pattern class="emphasis" regex="\*\*[^*]+\*\*|__[^_]+__|\*[^*\s][^*]*\*"/>
+  <pattern class="link" regex="!?\[[^\]]*\]\([^)]*\)|&lt;https?://[^&gt;]*&gt;"/>
 </syntax>

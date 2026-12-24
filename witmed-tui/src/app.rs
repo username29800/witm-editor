@@ -1,11 +1,19 @@
-//! Frontend state: button-bar placement/paging, one-shot shift, scroll offsets
-//! and the mapping from terminal events to core keys.
+//! Terminal application state and event loop.
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::io;
+
+use ratatui::crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use ratatui::layout::Rect;
+use ratatui::DefaultTerminal;
 use witmed_core::syntax::{Highlighter, SyntaxSet};
-use witmed_core::{BarAction, Editor, Key};
+use witmed_core::{Editor, Key};
 
+use crate::render;
+
+/// Where the button bar sits. Pressing its position button cycles
+/// top → bottom → right → left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarPos {
     Top,
@@ -15,8 +23,7 @@ pub enum BarPos {
 }
 
 impl BarPos {
-    /// Cycle order from the spec: top → bottom → right → left.
-    pub fn next(self) -> Self {
+    pub fn next(self) -> BarPos {
         match self {
             BarPos::Top => BarPos::Bottom,
             BarPos::Bottom => BarPos::Right,
@@ -26,137 +33,185 @@ impl BarPos {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum Hit {
-    Action { action: BarAction, enabled: bool },
-    PrevPage,
-    NextPage,
-    CyclePos,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Key(Key),
+    BarPrev,
+    BarNext,
+    BarMove,
 }
 
 pub struct App {
     pub ed: Editor,
+    pub syntaxes: SyntaxSet,
+    pub syntax: Option<usize>,
+    syntax_key: Option<(Option<String>, u64)>,
+    pub hl: Highlighter,
     pub bar_pos: BarPos,
     pub bar_page: usize,
-    /// One-shot shift latch from the bar; cleared after the next input.
-    pub shift: bool,
+    pub bar_pages: usize,
+    /// First document line on screen.
     pub top: usize,
-    pub hcol: usize,
-    pub win_top: usize,
-    pub win_hcol: usize,
-    /// Clickable regions from the last frame.
-    pub hits: Vec<(Rect, Hit)>,
-    pub syntaxes: SyntaxSet,
-    /// Highlighter for the current file, chosen by its path.
-    pub highlighter: Option<Highlighter>,
-    /// Path the highlighter was chosen for (`None` until the first choice).
-    highlighted_path: Option<Option<String>>,
+    /// Horizontal scroll in cells when wrapping is off.
+    pub hscroll: usize,
+    /// Clickable areas of the last frame.
+    pub hits: Vec<(Rect, Action)>,
 }
 
 impl App {
-    #[cfg(test)]
-    pub fn new(ed: Editor) -> Self {
-        App::with_syntaxes(ed, SyntaxSet::builtin())
-    }
-
-    pub fn with_syntaxes(ed: Editor, syntaxes: SyntaxSet) -> Self {
+    pub fn new(ed: Editor, syntaxes: SyntaxSet) -> Self {
         App {
             ed,
+            syntaxes,
+            syntax: None,
+            syntax_key: None,
+            hl: Highlighter::default(),
             bar_pos: BarPos::Top,
             bar_page: 0,
-            shift: false,
+            bar_pages: 1,
             top: 0,
-            hcol: 0,
-            win_top: 0,
-            win_hcol: 0,
+            hscroll: 0,
             hits: Vec::new(),
-            syntaxes,
-            highlighter: None,
-            highlighted_path: None,
         }
     }
 
-    /// Pick the syntax again when the file path changed (open, new, save as).
+    /// Picks the syntax again when the file or its first line may have changed.
     pub fn refresh_syntax(&mut self) {
-        if self.highlighted_path.as_ref() == Some(&self.ed.path) {
-            return;
+        let key = (self.ed.path().map(str::to_string), self.ed.version());
+        if self.syntax_key.as_ref() != Some(&key) {
+            self.syntax = self.syntaxes.detect(self.ed.path(), self.ed.doc().line(0));
+            self.syntax_key = Some(key);
         }
-        self.highlighter = self.ed.path.as_deref().and_then(|p| self.syntaxes.for_path(p)).map(Highlighter::new);
-        self.highlighted_path = Some(self.ed.path.clone());
     }
 
-    pub fn key(&mut self, key: Key) {
-        let key = if std::mem::take(&mut self.shift) { shifted(key) } else { key };
-        self.ed.handle(key);
+    pub fn syntax_name(&self) -> Option<&str> {
+        self.syntax.and_then(|i| self.syntaxes.get(i)).map(|s| s.name.as_str())
     }
 
-    pub fn click(&mut self, x: u16, y: u16) {
-        let hit = self
-            .hits
-            .iter()
-            .find(|(r, _)| x >= r.x && x < r.right() && y >= r.y && y < r.bottom())
-            .map(|(_, h)| *h);
-        match hit {
-            Some(Hit::Action { action: BarAction::Key(k), enabled: true }) => self.key(k),
-            Some(Hit::Action { action: BarAction::ShiftLatch, .. }) => self.shift = !self.shift,
-            Some(Hit::Action { action: BarAction::InputModeToggle, .. }) => {
-                let lang = self.ed.lang;
-                self.ed.message = Some(
-                    lang.pick(
-                        "Text-field mode needs a GUI or web frontend",
-                        "텍스트 필드 모드는 GUI/웹 환경에서만 지원됩니다",
-                    )
-                    .into(),
-                );
+    pub fn act(&mut self, a: Action) {
+        match a {
+            Action::Key(k) => {
+                let before = self.ed.bar_items();
+                self.ed.handle(k);
+                if self.ed.bar_items().iter().map(|b| &b.key).ne(before.iter().map(|b| &b.key)) {
+                    self.bar_page = 0;
+                }
             }
-            Some(Hit::PrevPage) => self.bar_page = self.bar_page.saturating_sub(1),
-            Some(Hit::NextPage) => self.bar_page += 1,
-            Some(Hit::CyclePos) => {
+            Action::BarPrev => self.bar_page = self.bar_page.saturating_sub(1),
+            Action::BarNext => self.bar_page = (self.bar_page + 1).min(self.bar_pages.saturating_sub(1)),
+            Action::BarMove => {
                 self.bar_pos = self.bar_pos.next();
                 self.bar_page = 0;
             }
-            _ => {}
         }
     }
-}
 
-fn shifted(key: Key) -> Key {
-    match key {
-        Key::Char(c) => Key::Char(c.to_ascii_uppercase()),
-        Key::Enter => Key::ForceNewline,
-        other => other,
+    pub fn run(&mut self, term: &mut DefaultTerminal) -> io::Result<()> {
+        while !self.ed.quit {
+            self.refresh_syntax();
+            term.draw(|f| render::draw(f, self))?;
+            match event::read()? {
+                Event::Key(k) => {
+                    if let Some(a) = map_key(k) {
+                        self.act(a);
+                    }
+                }
+                Event::Mouse(m) => {
+                    if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+                        let hit = self.hits.iter().find(|(r, _)| {
+                            m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height
+                        });
+                        if let Some((_, a)) = hit {
+                            self.act(*a);
+                        }
+                    }
+                }
+                Event::Paste(s) => {
+                    for c in s.chars() {
+                        match c {
+                            '\r' => {}
+                            '\n' => self.act(Action::Key(Key::ForceNewline)),
+                            '\t' => self.act(Action::Key(Key::Tab)),
+                            c => self.act(Action::Key(Key::Char(c))),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 
-/// Map a terminal key event to a core key. Only presses (and repeats) count:
-/// Windows also reports key releases.
-pub fn map_key(ev: KeyEvent) -> Option<Key> {
-    if !matches!(ev.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+/// Translates a terminal key event. Enter with any modifier (and Ctrl+J,
+/// which some terminals send for Ctrl+Enter) is the completion-skipping
+/// newline.
+pub fn map_key(k: KeyEvent) -> Option<Action> {
+    if k.kind == KeyEventKind::Release {
         return None;
     }
-    let m = ev.modifiers;
-    let any_mod = KeyModifiers::SHIFT
-        | KeyModifiers::CONTROL
-        | KeyModifiers::ALT
-        | KeyModifiers::SUPER
-        | KeyModifiers::META
-        | KeyModifiers::HYPER;
-    Some(match ev.code {
-        KeyCode::Enter if m.intersects(any_mod) => Key::ForceNewline,
-        KeyCode::Enter => Key::Enter,
-        // Ctrl+J is LF; many terminals send it for Ctrl+Enter.
-        KeyCode::Char('j') | KeyCode::Char('J') if m.contains(KeyModifiers::CONTROL) => Key::ForceNewline,
-        KeyCode::Char(c) if m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) => {
-            Key::Ctrl(c.to_ascii_lowercase())
+    let m = k.modifiers;
+    let ctrl = m.contains(KeyModifiers::CONTROL);
+    let key = match k.code {
+        KeyCode::Enter => {
+            let mods = KeyModifiers::SHIFT
+                | KeyModifiers::CONTROL
+                | KeyModifiers::ALT
+                | KeyModifiers::SUPER
+                | KeyModifiers::META
+                | KeyModifiers::HYPER;
+            if m.intersects(mods) {
+                Key::ForceNewline
+            } else {
+                Key::Enter
+            }
         }
+        KeyCode::Char('j' | 'J') if ctrl => Key::ForceNewline,
+        KeyCode::Char(c) if ctrl => Key::Ctrl(c.to_ascii_lowercase()),
         KeyCode::Char(c) => Key::Char(c),
+        KeyCode::Esc => Key::Esc,
         KeyCode::Tab | KeyCode::BackTab => Key::Tab,
         KeyCode::Backspace => Key::Backspace,
-        KeyCode::Esc => Key::Esc,
-        KeyCode::Up => Key::Up,
-        KeyCode::Down => Key::Down,
+        KeyCode::Delete => Key::Delete,
         KeyCode::Left => Key::Left,
         KeyCode::Right => Key::Right,
+        KeyCode::Up => Key::Up,
+        KeyCode::Down => Key::Down,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::F(2) => Key::InputModeToggle,
+        KeyCode::F(6) => return Some(Action::BarMove),
+        KeyCode::F(7) => return Some(Action::BarPrev),
+        KeyCode::F(8) => return Some(Action::BarNext),
         _ => return None,
-    })
+    };
+    Some(Action::Key(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(code: KeyCode, m: KeyModifiers) -> Option<Action> {
+        map_key(KeyEvent::new(code, m))
+    }
+
+    #[test]
+    fn modified_enter_is_forced_newline() {
+        assert_eq!(ev(KeyCode::Enter, KeyModifiers::NONE), Some(Action::Key(Key::Enter)));
+        for m in [KeyModifiers::SHIFT, KeyModifiers::CONTROL, KeyModifiers::ALT, KeyModifiers::SUPER] {
+            assert_eq!(ev(KeyCode::Enter, m), Some(Action::Key(Key::ForceNewline)));
+        }
+        assert_eq!(ev(KeyCode::Char('j'), KeyModifiers::CONTROL), Some(Action::Key(Key::ForceNewline)));
+        assert_eq!(ev(KeyCode::Char('P'), KeyModifiers::CONTROL), Some(Action::Key(Key::Ctrl('p'))));
+        assert_eq!(ev(KeyCode::Char('O'), KeyModifiers::SHIFT), Some(Action::Key(Key::Char('O'))));
+    }
+
+    #[test]
+    fn bar_position_cycles() {
+        let order = [BarPos::Top, BarPos::Bottom, BarPos::Right, BarPos::Left, BarPos::Top];
+        for w in order.windows(2) {
+            assert_eq!(w[0].next(), w[1]);
+        }
+    }
 }

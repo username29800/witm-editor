@@ -1,13 +1,14 @@
-//! Grapheme and word helpers. Columns everywhere in the core are grapheme indices.
+//! Grapheme and word helpers. Columns everywhere in witmed are grapheme
+//! indices, so a Hangul syllable or an emoji counts as one column.
 
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Number of grapheme clusters in `s`.
+/// Number of graphemes in `s`.
 pub fn glen(s: &str) -> usize {
     s.graphemes(true).count()
 }
 
-/// Byte offset of grapheme index `g` (or `s.len()` past the end).
+/// Byte offset of grapheme `g` (or `s.len()` past the end).
 pub fn gbyte(s: &str, g: usize) -> usize {
     s.grapheme_indices(true)
         .nth(g)
@@ -15,42 +16,85 @@ pub fn gbyte(s: &str, g: usize) -> usize {
         .unwrap_or(s.len())
 }
 
-/// Slice of `s` between grapheme indices `a..b`.
+/// Slice of `s` from grapheme `a` to grapheme `b` (end exclusive).
 pub fn gslice(s: &str, a: usize, b: usize) -> &str {
-    &s[gbyte(s, a)..gbyte(s, b)]
+    let x = gbyte(s, a);
+    let y = gbyte(s, b).max(x);
+    &s[x..y]
 }
 
-/// Word separators per spec: ASCII space, tab and line endings.
-pub fn is_ws(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r')
+/// Grapheme column of byte offset `byte` (rounded down to a grapheme start).
+pub fn gcol(s: &str, byte: usize) -> usize {
+    s.grapheme_indices(true).take_while(|(i, _)| *i < byte).count()
 }
 
-/// Whitespace-separated words of `s`.
-pub fn words(s: &str) -> impl Iterator<Item = &str> {
-    s.split(is_ws).filter(|w| !w.is_empty())
+/// Characters that make up a word: letters and digits of any script
+/// (ASCII `A-Z a-z 0-9` included) and `_`. Everything else (whitespace,
+/// punctuation, symbols) separates words.
+pub fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
-/// Words of a single line with their grapheme spans `(start, end, word)`.
-pub fn word_spans(line: &str) -> Vec<(usize, usize, &str)> {
+fn is_word_grapheme(g: &str) -> bool {
+    g.chars().next().is_some_and(is_word_char)
+}
+
+/// Words of `s` as grapheme spans `(start, end)`, end exclusive.
+pub fn word_spans(s: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
-    let mut start: Option<(usize, usize)> = None; // (grapheme idx, byte idx)
-    let mut gi = 0;
-    for (bi, g) in line.grapheme_indices(true) {
-        let ws = g.chars().all(is_ws);
-        match (ws, start) {
-            (false, None) => start = Some((gi, bi)),
-            (true, Some((sg, sb))) => {
-                out.push((sg, gi, &line[sb..bi]));
+    let mut start = None;
+    let mut n = 0;
+    for (i, g) in s.graphemes(true).enumerate() {
+        match (is_word_grapheme(g), start) {
+            (true, None) => start = Some(i),
+            (false, Some(st)) => {
+                out.push((st, i));
                 start = None;
             }
             _ => {}
         }
-        gi += 1;
+        n = i + 1;
     }
-    if let Some((sg, sb)) = start {
-        out.push((sg, gi, &line[sb..]));
+    if let Some(st) = start {
+        out.push((st, n));
     }
     out
+}
+
+/// Words of `s` with their byte offsets.
+pub fn words_with_offsets(s: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in s.char_indices() {
+        match (is_word_char(c), start) {
+            (true, None) => start = Some(i),
+            (false, Some(st)) => {
+                out.push((st, &s[st..i]));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(st) = start {
+        out.push((st, &s[st..]));
+    }
+    out
+}
+
+/// Words of `s`.
+pub fn words(s: &str) -> Vec<&str> {
+    words_with_offsets(s).into_iter().map(|(_, w)| w).collect()
+}
+
+/// The part of a word that ends at grapheme column `col`:
+/// returns its start column and text (empty when `col` is not after a word char).
+pub fn word_prefix(s: &str, col: usize) -> (usize, &str) {
+    let gs: Vec<&str> = s.graphemes(true).take(col).collect();
+    let mut start = gs.len();
+    while start > 0 && is_word_grapheme(gs[start - 1]) {
+        start -= 1;
+    }
+    (start, gslice(s, start, gs.len()))
 }
 
 #[cfg(test)]
@@ -58,14 +102,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spans() {
-        let v = word_spans("  ab\tcd. 한글");
-        assert_eq!(v, vec![(2, 4, "ab"), (5, 8, "cd."), (9, 11, "한글")]);
+    fn words_split_on_punctuation() {
+        assert_eq!(words("foo.bar(baz_1, 한글)"), vec!["foo", "bar", "baz_1", "한글"]);
+        assert_eq!(word_spans("a-bc d"), vec![(0, 1), (2, 4), (5, 6)]);
     }
 
     #[test]
-    fn slicing() {
-        assert_eq!(gslice("가나다라", 1, 3), "나다");
-        assert_eq!(glen("e\u{301}x"), 2);
+    fn prefix_before_cursor() {
+        assert_eq!(word_prefix("let abc", 6), (4, "ab"));
+        assert_eq!(word_prefix("x.", 2), (2, ""));
+    }
+
+    #[test]
+    fn grapheme_columns() {
+        let s = "a한b";
+        assert_eq!(glen(s), 3);
+        assert_eq!(gslice(s, 1, 2), "한");
+        assert_eq!(gcol(s, gbyte(s, 2)), 2);
     }
 }

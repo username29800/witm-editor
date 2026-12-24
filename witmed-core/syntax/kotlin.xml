@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<syntax name="Kotlin" extensions="kt kts">
+  <region class="comment" start="//" end="$"/>
+  <region class="comment" start="/*" end="*/" multiline="true"/>
+  <region class="string" start="&quot;&quot;&quot;" end="&quot;&quot;&quot;" multiline="true"/>
+  <region class="string" start="&quot;" end="&quot;" escape="\"/>
+  <pattern class="string" regex="'(\\.|[^\\'])+'"/>
+  <pattern class="preproc" regex="@[A-Za-z_][A-Za-z0-9_.:]*"/>
+  <keywords class="keyword">abstract actual annotation as break by catch class companion const constructor continue crossinline data delegate do dynamic else enum expect external field final finally for fun get if import in infix init inline inner interface internal is lateinit noinline object open operator out override package private protected public reified return sealed set super suspend tailrec this throw try typealias typeof val value var vararg when where while</keywords>
+  <keywords class="type">Any Unit Nothing Int Long Short Byte Double Float Boolean Char String Array List Map Set</keywords>
+  <keywords class="constant">null true false it</keywords>
+  <pattern class="type" regex="[A-Z][A-Za-z0-9_]*"/>
+  <pattern class="number" regex="[0-9][0-9a-zA-Z_.]*"/>
+</syntax>

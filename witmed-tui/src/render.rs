@@ -1,64 +1,103 @@
-//! Drawing: document viewport, window overlay, prompt, completion popup,
-//! button bar and status line.
+//! Drawing: button bar, text area with the inline window, status line and
+//! pop-ups.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-use witmed_core::syntax::{Highlighter, Span, Syntax};
-use witmed_core::{BarAction, Editor, Mode, Phase, Pos, UiState};
+use witmed_core::syntax::{StyleDef, Syntax};
+use witmed_core::text::glen;
+use witmed_core::{Phase, Pos};
 
-use crate::app::{App, BarPos, Hit};
+use crate::app::{Action, App, BarPos};
 
-const TAB: usize = 4;
-const SIDE_BAR_WIDTH: u16 = 16;
+const SIDE_BAR_WIDTH: u16 = 26;
+const BAR_BG: Color = Color::Indexed(236);
+const WIN_BG: Color = Color::Indexed(235);
+const WIN_STATUS_BG: Color = Color::Blue;
 
-fn gw(g: &str) -> usize {
-    if g == "\t" { TAB } else { g.width() }
+/// Display width of a grapheme. Tabs take four cells; zero-width
+/// graphemes (control characters) are drawn as one `·`.
+pub fn gw(g: &str) -> usize {
+    if g == "\t" {
+        4
+    } else {
+        UnicodeWidthStr::width(g).max(1)
+    }
 }
 
-fn disp(g: &str) -> &str {
-    if g == "\t" { "    " } else { g }
+fn shown(g: &str) -> &str {
+    if g == "\t" {
+        "    "
+    } else if UnicodeWidthStr::width(g) == 0 {
+        "·"
+    } else {
+        g
+    }
 }
 
-fn swidth(s: &str) -> usize {
+/// Cells taken by the first `col` graphemes of `s`.
+pub fn width_to(s: &str, col: usize) -> usize {
+    s.graphemes(true).take(col).map(gw).sum()
+}
+
+fn str_width(s: &str) -> usize {
     s.graphemes(true).map(gw).sum()
 }
 
-fn window_style() -> Style {
-    Style::default().bg(Color::Blue).fg(Color::White)
+/// Grapheme ranges of `s` that fit in `width` cells each.
+pub fn wrap_segments(s: &str, width: usize) -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    let (mut start, mut w, mut i) = (0, 0, 0);
+    for g in s.graphemes(true) {
+        let gwid = gw(g);
+        if w + gwid > width && i > start {
+            v.push((start, i));
+            start = i;
+            w = 0;
+        }
+        w += gwid;
+        i += 1;
+    }
+    v.push((start, i));
+    v
 }
 
-/// Default colours for the common class names; other classes stay plain
-/// unless the definition gives them a `<style>`.
-fn default_class_style(class: &str) -> Style {
-    let fg = |c| Style::default().fg(c);
-    match class {
-        "keyword" => fg(Color::LightMagenta),
-        "type" => fg(Color::LightCyan),
-        "string" => fg(Color::LightGreen),
-        "comment" => fg(Color::DarkGray),
-        "number" | "constant" => fg(Color::LightYellow),
-        "function" | "link" | "tag" => fg(Color::LightBlue),
-        "attribute" | "macro" | "preproc" => fg(Color::Cyan),
-        "property" => fg(Color::Yellow),
-        "heading" => fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        "emphasis" => Style::default().add_modifier(Modifier::BOLD),
-        _ => Style::default(),
+/// Writes `s` at (x, y), clipped to `max` cells. Returns cells written.
+fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, max: usize, style: Style) -> usize {
+    let mut used = 0;
+    for g in s.graphemes(true) {
+        let w = gw(g);
+        if used + w > max {
+            break;
+        }
+        buf.set_stringn(x + used as u16, y, shown(g), w, style);
+        used += w;
+    }
+    used
+}
+
+fn fill(buf: &mut Buffer, r: Rect, style: Style) {
+    for y in r.top()..r.bottom() {
+        for x in r.left()..r.right() {
+            buf[(x, y)].set_symbol(" ").set_style(style);
+        }
     }
 }
 
-fn parse_color(s: &str) -> Option<Color> {
-    let s = s.to_ascii_lowercase();
-    if let Some(hex) = s.strip_prefix('#').filter(|h| h.len() == 6) {
+fn color(name: &str) -> Option<Color> {
+    let n = name.to_ascii_lowercase();
+    if let Some(hex) = n.strip_prefix('#') {
         let v = u32::from_str_radix(hex, 16).ok()?;
         return Some(Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8));
     }
-    Some(match s.as_str() {
+    Some(match n.as_str() {
         "black" => Color::Black,
         "red" => Color::Red,
         "green" => Color::Green,
@@ -79,504 +118,534 @@ fn parse_color(s: &str) -> Option<Color> {
     })
 }
 
-/// Style per class index of a syntax, with its `<style>` overrides applied.
-fn class_styles(syntax: &Syntax) -> Vec<Style> {
-    (0..syntax.classes().len())
-        .map(|i| {
-            let mut st = default_class_style(&syntax.classes()[i]);
-            if let Some(cs) = syntax.style(i) {
-                if let Some(c) = cs.color.as_deref().and_then(parse_color) {
-                    st = st.fg(c);
-                }
-                st = if cs.bold { st.add_modifier(Modifier::BOLD) } else { st.remove_modifier(Modifier::BOLD) };
-            }
-            st
-        })
-        .collect()
-}
-
-fn span_at(spans: &[Span], byte: usize) -> Option<&Span> {
-    let i = spans.partition_point(|s| s.end <= byte);
-    spans.get(i).filter(|s| s.start <= byte)
-}
-
-/// Visual rows `(start, end)` in grapheme indices for one line.
-fn rows_for(gs: &[&str], width: usize, wrap: bool, hcol: usize) -> Vec<(usize, usize)> {
-    if !wrap {
-        return vec![(hcol.min(gs.len()), gs.len())];
-    }
-    let mut rows = Vec::new();
-    let (mut start, mut acc) = (0, 0);
-    for (i, g) in gs.iter().enumerate() {
-        let w = gw(g);
-        if acc + w > width && i > start {
-            rows.push((start, i));
-            start = i;
-            acc = 0;
+/// Default look of the rule classes; a `<style>` in the rule file overrides it.
+pub fn class_style(syn: &Syntax, class: &str) -> Style {
+    if let Some(StyleDef { color: c, bold, italic, underline, .. }) = syn.style_for(class) {
+        let mut s = Style::default();
+        if let Some(c) = c.as_deref().and_then(color) {
+            s = s.fg(c);
         }
-        acc += w;
+        if *bold {
+            s = s.add_modifier(Modifier::BOLD);
+        }
+        if *italic {
+            s = s.add_modifier(Modifier::ITALIC);
+        }
+        if *underline {
+            s = s.add_modifier(Modifier::UNDERLINED);
+        }
+        return s;
     }
-    rows.push((start, gs.len()));
-    rows
+    let s = Style::default();
+    match class {
+        "comment" => s.fg(Color::Indexed(245)),
+        "string" | "code" => s.fg(Color::Green),
+        "keyword" => s.fg(Color::Magenta),
+        "type" => s.fg(Color::Cyan),
+        "number" | "constant" => s.fg(Color::Yellow),
+        "preproc" => s.fg(Color::LightBlue),
+        "function" | "builtin" => s.fg(Color::Blue),
+        "tag" => s.fg(Color::LightBlue),
+        "attribute" | "variable" => s.fg(Color::LightCyan),
+        "heading" => s.fg(Color::LightYellow).add_modifier(Modifier::BOLD),
+        "emphasis" => s.add_modifier(Modifier::ITALIC),
+        "link" => s.fg(Color::LightBlue).add_modifier(Modifier::UNDERLINED),
+        _ => s,
+    }
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    app.hits.clear();
     let area = f.area();
-    if area.width < SIDE_BAR_WIDTH + 8 || area.height < 5 {
+    if area.width < 8 || area.height < 4 {
         return;
     }
-    let status = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-    let rest = Rect::new(area.x, area.y, area.width, area.height - 1);
-    let (bar, doc) = split_bar(rest, app.bar_pos);
-    app.hits.clear();
-    let cursor = {
-        let buf = f.buffer_mut();
-        scroll_to_cursor(app, doc.width as usize, doc.height as usize);
-        app.refresh_syntax();
-        // Highlighting belongs to navigation mode (also under a window opened
-        // from it); delete/duplicate modes keep plain text so marks stand out.
-        let highlight = if app.ed.mode == Mode::Navigate { app.highlighter.as_mut() } else { None };
-        let doc_cursor = draw_doc(buf, doc, &app.ed, app.top, app.hcol, highlight);
-        let overlay_cursor = draw_overlays(buf, doc, app, doc_cursor);
-        draw_bar(buf, bar, app);
-        draw_status(buf, status, app);
-        overlay_cursor.or(doc_cursor)
+    let status = Rect { y: area.bottom() - 1, height: 1, ..area };
+    let main = Rect { height: area.height - 1, ..area };
+    let side = SIDE_BAR_WIDTH.min(main.width / 2);
+    let (bar, text) = match app.bar_pos {
+        BarPos::Top => (Rect { height: 1, ..main }, Rect { y: main.y + 1, height: main.height - 1, ..main }),
+        BarPos::Bottom => (Rect { y: main.bottom() - 1, height: 1, ..main }, Rect { height: main.height - 1, ..main }),
+        BarPos::Left => (Rect { width: side, ..main }, Rect { x: main.x + side, width: main.width - side, ..main }),
+        BarPos::Right => (Rect { x: main.right() - side, width: side, ..main }, Rect { width: main.width - side, ..main }),
     };
+    draw_bar(f.buffer_mut(), app, bar);
+    let out = draw_text(f.buffer_mut(), app, text);
+    let mut cursor = out.doc_cursor;
+    if out.win_cursor.is_some() {
+        cursor = out.win_cursor;
+    }
+
+    // Prompt: in the window's status row when the window is shown,
+    // otherwise on the editor status line.
+    let prompt = prompt_text(app);
+    match (&prompt, out.win_status) {
+        (Some((s, cx)), Some(r)) => {
+            let buf = f.buffer_mut();
+            let st = Style::default().bg(WIN_STATUS_BG).fg(Color::White);
+            fill(buf, r, st);
+            put(buf, r.x, r.y, s, r.width as usize, st);
+            cursor = Some((r.x + (*cx).min(r.width as usize - 1) as u16, r.y));
+            draw_status(f.buffer_mut(), app, status, None);
+        }
+        (Some((s, cx)), None) => {
+            let buf = f.buffer_mut();
+            let st = Style::default().bg(Color::Indexed(238)).fg(Color::White);
+            fill(buf, status, st);
+            put(buf, status.x, status.y, s, status.width as usize, st);
+            cursor = Some((status.x + (*cx).min(status.width as usize - 1) as u16, status.y));
+        }
+        (None, _) => draw_status(f.buffer_mut(), app, status, out.win_status),
+    }
+
+    if let (Some(c), Some((x, y))) = (app.ed.window.as_ref().and_then(|w| w.completion.as_ref()), out.win_cursor) {
+        draw_completion(f, text, x, y, &c.items, c.index);
+    }
+    if let Some(m) = &app.ed.menu {
+        draw_menu(f, app, area, m.index);
+        cursor = None;
+    }
     if let Some((x, y)) = cursor {
         f.set_cursor_position((x, y));
     }
 }
 
-fn split_bar(r: Rect, pos: BarPos) -> (Rect, Rect) {
-    let bw = SIDE_BAR_WIDTH;
-    match pos {
-        BarPos::Top => (Rect::new(r.x, r.y, r.width, 1), Rect::new(r.x, r.y + 1, r.width, r.height - 1)),
-        BarPos::Bottom => (
-            Rect::new(r.x, r.bottom() - 1, r.width, 1),
-            Rect::new(r.x, r.y, r.width, r.height - 1),
-        ),
-        BarPos::Left => (Rect::new(r.x, r.y, bw, r.height), Rect::new(r.x + bw, r.y, r.width - bw, r.height)),
-        BarPos::Right => (
-            Rect::new(r.right() - bw, r.y, bw, r.height),
-            Rect::new(r.x, r.y, r.width - bw, r.height),
-        ),
-    }
-}
-
-fn scroll_to_cursor(app: &mut App, width: usize, height: usize) {
+/// The prompt (or snippet picker) line and the cursor's cell offset in it.
+fn prompt_text(app: &App) -> Option<(String, usize)> {
     let ed = &app.ed;
-    let c = ed.cursor;
-    let mut top = app.top.min(c.line);
-    let mut hcol = app.hcol;
-    let graphemes = |l: usize| ed.doc.line(l).graphemes(true).collect::<Vec<_>>();
-    if ed.wrap {
-        hcol = 0;
-        loop {
-            let mut rows = 0;
-            for l in top..c.line {
-                rows += rows_for(&graphemes(l), width, true, 0).len();
-            }
-            let cr = rows_for(&graphemes(c.line), width, true, 0);
-            let idx = cr.iter().position(|&(s, e)| c.col >= s && c.col < e).unwrap_or(cr.len() - 1);
-            rows += idx + 1;
-            if rows <= height || top >= c.line {
-                break;
-            }
-            top += 1;
-        }
-    } else {
-        if c.line >= top + height {
-            top = c.line + 1 - height;
-        }
-        let gs = graphemes(c.line);
-        if gs.is_empty() {
-            hcol = 0;
-        } else {
-            hcol = hcol.min(c.col);
-            let end = c.col.min(gs.len() - 1);
-            while hcol < end && gs[hcol..=end].iter().map(|g| gw(g)).sum::<usize>() > width.saturating_sub(1) {
-                hcol += 1;
-            }
-        }
-    }
-    app.top = top;
-    app.hcol = hcol;
-}
-
-fn draw_doc(
-    buf: &mut Buffer,
-    area: Rect,
-    ed: &Editor,
-    top: usize,
-    hcol: usize,
-    mut highlight: Option<&mut Highlighter>,
-) -> Option<(u16, u16)> {
-    let width = area.width as usize;
-    let styles = highlight.as_ref().map(|h| class_styles(&h.syntax)).unwrap_or_default();
-    let targets: HashSet<Pos> = if ed.mode == Mode::Duplicate {
-        ed.duplicate_targets().into_iter().collect()
-    } else {
-        HashSet::new()
-    };
-    let marker = Style::default().bg(Color::Magenta).fg(Color::White);
-    let found = Style::default().bg(Color::Yellow).fg(Color::Black);
-    let mut cursor = None;
-    let mut y = area.y;
-    let mut l = top;
-    while l < ed.doc.line_count() && y < area.bottom() {
-        let (offsets, gs): (Vec<usize>, Vec<&str>) = ed.doc.line(l).grapheme_indices(true).unzip();
-        let rows = rows_for(&gs, width, ed.wrap, hcol);
-        let spans = match highlight.as_deref_mut() {
-            Some(h) => h.line(&ed.doc, ed.doc_version(), l),
-            None => Vec::new(),
+    if ed.picker.is_some() {
+        let p = ed.picker.as_ref()?;
+        let names = ed.picker_names();
+        let label = ed.lang.pick("Snippet", "스니펫");
+        let filt = ed.lang.pick("filter", "필터");
+        let s = match names.get(p.index) {
+            Some(n) => format!("{label}: {n} ({}/{})  [{filt}: {}]", p.index + 1, names.len(), p.filter),
+            None => format!("{label}: -  [{filt}: {}]", p.filter),
         };
-        let base = if ed.mode == Mode::Delete && ed.delete_marks.contains(&l) {
-            Style::default().bg(Color::Red).fg(Color::White)
-        } else {
-            Style::default()
-        };
-        for (ri, &(s, e)) in rows.iter().enumerate() {
-            if y >= area.bottom() {
-                break;
-            }
-            buf.set_style(Rect::new(area.x, y, area.width, 1), base);
-            let mut x = area.x;
-            for (gi, g) in gs.iter().enumerate().take(e).skip(s) {
-                let w = gw(g) as u16;
-                if x + w > area.right() {
-                    break;
-                }
-                let p = Pos::new(l, gi);
-                let mut st = base;
-                if let Some(sp) = span_at(&spans, offsets[gi]) {
-                    st = st.patch(styles[sp.class]);
-                }
-                if ed.search_highlight.is_some_and(|(a, b)| p >= a && p < b) {
-                    st = found;
-                }
-                if targets.contains(&p) {
-                    st = marker;
-                }
-                if p == ed.cursor {
-                    cursor = Some((x, y));
-                }
-                buf.set_stringn(x, y, disp(g), w as usize, st);
-                x += w;
-            }
-            if ri + 1 == rows.len() {
-                if targets.contains(&Pos::new(l, gs.len())) && x < area.right() {
-                    buf.set_string(x, y, " ", marker);
-                }
-                if cursor.is_none() && ed.cursor.line == l && ed.cursor.col >= e {
-                    cursor = Some((x.min(area.right() - 1), y));
-                }
-            }
-            y += 1;
-        }
-        l += 1;
+        let w = str_width(&s);
+        return Some((s, w.saturating_sub(1)));
     }
-    while y < area.bottom() {
-        buf.set_string(area.x, y, "~", Style::default().fg(Color::DarkGray));
-        y += 1;
-    }
-    cursor
+    let p = ed.prompt.as_ref()?;
+    let head = format!("{}: ", p.label);
+    let cx = str_width(&head) + width_to(&p.input, p.cur);
+    Some((head + &p.input, cx))
 }
 
-/// Place a `w`×`h` box with its top-left corner on the anchor, flipping to
-/// another corner when it would leave `area`.
-fn place(area: Rect, (cx, cy): (u16, u16), w: u16, h: u16) -> Rect {
-    let w = w.min(area.width);
-    let h = h.min(area.height);
-    let x = if cx + w <= area.right() { cx } else { (cx + 1).saturating_sub(w).max(area.x) };
-    let y = if cy + h <= area.bottom() { cy } else { (cy + 1).saturating_sub(h).max(area.y) };
-    Rect::new(x, y, w, h)
+fn bar_style() -> Style {
+    Style::default().bg(BAR_BG).fg(Color::White)
 }
 
-fn draw_box(buf: &mut Buffer, r: Rect, fill: Style, border: Style) {
-    for y in r.y..r.bottom() {
-        buf.set_string(r.x, y, " ".repeat(r.width as usize), fill);
-    }
-    if r.width < 2 || r.height < 2 {
-        return;
-    }
-    let inner = (r.width - 2) as usize;
-    buf.set_string(r.x, r.y, format!("┌{}┐", "─".repeat(inner)), border);
-    buf.set_string(r.x, r.bottom() - 1, format!("└{}┘", "─".repeat(inner)), border);
-    for y in r.y + 1..r.bottom() - 1 {
-        buf.set_string(r.x, y, "│", border);
-        buf.set_string(r.right() - 1, y, "│", border);
-    }
+fn button_style() -> Style {
+    Style::default().bg(Color::Indexed(240)).fg(Color::White).add_modifier(Modifier::BOLD)
 }
 
-/// Draw one line of text into a row starting at grapheme `from`; returns the
-/// x of grapheme `mark` if it was drawn (or of the end when `mark` == len).
-#[allow(clippy::too_many_arguments)]
-fn draw_row(buf: &mut Buffer, x0: u16, y: u16, width: u16, text: &str, from: usize, mark: Option<usize>, st: Style) -> Option<u16> {
-    let mut x = x0;
-    let mut at = None;
-    let gs: Vec<&str> = text.graphemes(true).collect();
-    for (i, g) in gs.iter().enumerate().skip(from) {
-        let w = gw(g) as u16;
-        if x + w > x0 + width {
-            break;
-        }
-        if mark == Some(i) {
-            at = Some(x);
-        }
-        buf.set_stringn(x, y, disp(g), w as usize, st);
-        x += w;
-    }
-    if mark == Some(gs.len()) && x < x0 + width {
-        at = Some(x);
-    }
-    at
-}
-
-fn draw_overlays(buf: &mut Buffer, area: Rect, app: &mut App, doc_cursor: Option<(u16, u16)>) -> Option<(u16, u16)> {
-    let anchor = doc_cursor.unwrap_or((area.x, area.y));
-    let border = Style::default().bg(Color::Blue).fg(Color::Yellow).add_modifier(Modifier::BOLD);
-    let prompt_style = Style::default().bg(Color::Yellow).fg(Color::Black);
-
-    let visible_window = app.ed.window.as_ref().filter(|w| w.phase != Phase::Searching).is_some();
-    if !visible_window {
-        app.win_top = 0;
-        app.win_hcol = 0;
-        // A prompt outside a window (repeat count) gets a one-line box at the cursor.
-        let p = app.ed.prompt.as_ref()?;
-        let text = format!("{}: {}", p.label, p.input);
-        let w = (swidth(&text) as u16 + 3).clamp(20, area.width);
-        let r = place(area, anchor, w, 3);
-        draw_box(buf, r, prompt_style, prompt_style);
-        buf.set_stringn(r.x + 1, r.y + 1, &text, (r.width - 2) as usize, prompt_style);
-        return Some(((r.x + 1 + swidth(&text) as u16).min(r.right() - 2), r.y + 1));
-    }
-
-    let (cfg_w, cfg_h) = (app.ed.config.width, app.ed.config.height);
-    let rect = place(area, anchor, cfg_w + 2, cfg_h + 2);
-    let inner = Rect::new(rect.x + 1, rect.y + 1, rect.width.saturating_sub(2), rect.height.saturating_sub(2));
-    if inner.width == 0 || inner.height == 0 {
-        return None;
-    }
-
-    // Keep the window cursor in view.
-    {
-        let w = app.ed.window.as_ref().expect("visible window");
-        let cur = w.cur;
-        app.win_top = app.win_top.min(cur.line);
-        if cur.line >= app.win_top + inner.height as usize {
-            app.win_top = cur.line + 1 - inner.height as usize;
-        }
-        let gs: Vec<&str> = w.lines[cur.line].graphemes(true).collect();
-        app.win_hcol = app.win_hcol.min(cur.col);
-        while app.win_hcol < cur.col
-            && gs[app.win_hcol..cur.col].iter().map(|g| gw(g)).sum::<usize>() >= inner.width as usize
-        {
-            app.win_hcol += 1;
-        }
-    }
-
-    let ed = &app.ed;
-    let w = ed.window.as_ref().expect("visible window");
-    draw_box(buf, rect, window_style(), border);
-    let l = ed.lang;
-    let title = match (w.phase, w.from_duplicate) {
-        (Phase::Active, false) => l.pick(" window · input ", " 창 · 입력 "),
-        (Phase::Active, true) => l.pick(" window · input [dup] ", " 창 · 입력 [복제] "),
-        (_, false) => l.pick(" window · waiting ", " 창 · 대기 "),
-        (_, true) => l.pick(" window · waiting [dup] ", " 창 · 대기 [복제] "),
-    };
-    buf.set_stringn(rect.x + 1, rect.y, title, inner.width as usize, border);
-    let esc = format!(" esc:{} ", ed.config.escape);
-    let esc_w = swidth(&esc) as u16;
-    if esc_w + swidth(title) as u16 + 2 < rect.width {
-        buf.set_string(rect.right() - 1 - esc_w, rect.y, &esc, border);
-    }
-
-    let mut cursor = None;
-    if let Some(sel) = ed.snippet_menu {
-        if ed.snippets.is_empty() {
-            let empty = l.pick("(no snippets)", "(스니펫 없음)");
-            buf.set_stringn(inner.x, inner.y, empty, inner.width as usize, window_style());
-        }
-        let first = sel.saturating_sub(inner.height as usize - 1);
-        for (row, (name, body)) in ed.snippets.iter().enumerate().skip(first).take(inner.height as usize) {
-            let st = if row == sel { window_style().add_modifier(Modifier::REVERSED) } else { window_style() };
-            let preview = body.lines().next().unwrap_or("");
-            let line = format!("{name} — {preview}");
-            let y = inner.y + (row - first) as u16;
-            buf.set_string(inner.x, y, " ".repeat(inner.width as usize), st);
-            buf.set_stringn(inner.x, y, &line, inner.width as usize, st);
-        }
-    } else {
-        for (row, li) in (app.win_top..w.lines.len()).enumerate().take(inner.height as usize) {
-            let y = inner.y + row as u16;
-            let mark = (li == w.cur.line).then_some(w.cur.col);
-            let hcol = if li == w.cur.line { app.win_hcol } else { 0 };
-            let at = draw_row(buf, inner.x, y, inner.width, &w.lines[li], hcol, mark, window_style());
-            if w.phase == Phase::Active {
-                if let Some(x) = at {
-                    cursor = Some((x, y));
-                }
-            }
-        }
-        if w.phase == Phase::Active && cursor.is_none() {
-            cursor = Some((inner.right() - 1, inner.y));
-        }
-    }
-
-    // Completion popup next to the window cursor.
-    if let (Some((cx, cy)), false) = (cursor, w.completion.items.is_empty()) {
-        let items = &w.completion.items;
-        let pw = (items.iter().map(|s| swidth(s)).max().unwrap_or(0) as u16 + 2).min(area.width);
-        let ph = (items.len() as u16).min(area.height);
-        let y = if cy + 1 + ph <= area.bottom() { cy + 1 } else { cy.saturating_sub(ph).max(area.y) };
-        let x = cx.min(area.right().saturating_sub(pw));
-        for (i, item) in items.iter().enumerate().take(ph as usize) {
-            let st = if w.completion.selected == Some(i) {
-                Style::default().bg(Color::White).fg(Color::Black).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().bg(Color::Cyan).fg(Color::Black)
-            };
-            let yy = y + i as u16;
-            buf.set_string(x, yy, " ".repeat(pw as usize), st);
-            buf.set_stringn(x + 1, yy, item, pw.saturating_sub(2) as usize, st);
-        }
-    }
-
-    // Prompt overlays the window's top row.
-    if let Some(p) = &ed.prompt {
-        let text = format!("{}: {}", p.label, p.input);
-        buf.set_string(inner.x, inner.y, " ".repeat(inner.width as usize), prompt_style);
-        buf.set_stringn(inner.x, inner.y, &text, inner.width as usize, prompt_style);
-        cursor = Some(((inner.x + swidth(&text) as u16).min(inner.right() - 1), inner.y));
-    }
-    cursor
-}
-
-fn draw_bar(buf: &mut Buffer, r: Rect, app: &mut App) {
+fn draw_bar(buf: &mut Buffer, app: &mut App, r: Rect) {
+    fill(buf, r, bar_style());
     let items = app.ed.bar_items();
-    let bg = Style::default().bg(Color::Black).fg(Color::Gray);
-    let ctrl = Style::default().bg(Color::DarkGray).fg(Color::White).add_modifier(Modifier::BOLD);
-    let on = Style::default().bg(Color::Gray).fg(Color::Black);
-    let off = Style::default().bg(Color::Black).fg(Color::DarkGray);
-    let latched = Style::default().bg(Color::Yellow).fg(Color::Black).add_modifier(Modifier::BOLD);
-    buf.set_style(r, bg);
-    for y in r.y..r.bottom() {
-        buf.set_string(r.x, y, " ".repeat(r.width as usize), bg);
-    }
-
-    let horizontal = matches!(app.bar_pos, BarPos::Top | BarPos::Bottom);
-    let label_w = |i: usize| swidth(items[i].label) + 2;
-    let mut pages: Vec<Vec<usize>> = Vec::new();
-    if horizontal {
-        let avail = r.width.saturating_sub(10) as usize;
-        let mut page = Vec::new();
+    let item_text = |i: &witmed_core::BarItem| (i.key.clone(), format!(":{} ", i.desc));
+    let key_style = |enabled: bool| {
+        let s = bar_style().add_modifier(Modifier::BOLD);
+        if enabled {
+            s.fg(Color::Yellow)
+        } else {
+            s.fg(Color::Gray)
+        }
+    };
+    let pos_label = "⇄F6";
+    if matches!(app.bar_pos, BarPos::Top | BarPos::Bottom) {
+        let left = [(format!(" {pos_label} "), Action::BarMove), (" ◀F7 ".to_string(), Action::BarPrev)];
+        let right_w = str_width(" 99/99 F8▶ ") + str_width(&format!(" {pos_label} "));
+        let left_w: usize = left.iter().map(|(s, _)| str_width(s)).sum();
+        let inner = (r.width as usize).saturating_sub(left_w + right_w + 2).max(1);
+        // Pack items into pages.
+        let mut pages: Vec<Vec<usize>> = vec![Vec::new()];
         let mut used = 0;
-        for i in 0..items.len() {
-            let w = label_w(i) + 1;
-            if used + w > avail && !page.is_empty() {
-                pages.push(std::mem::take(&mut page));
+        for (i, it) in items.iter().enumerate() {
+            let (k, d) = item_text(it);
+            let w = 1 + str_width(&k) + str_width(&d);
+            if used + w > inner && !pages.last().expect("one page").is_empty() {
+                pages.push(Vec::new());
                 used = 0;
             }
-            page.push(i);
+            pages.last_mut().expect("one page").push(i);
             used += w;
         }
-        pages.push(page);
-    } else {
-        let per = r.height.saturating_sub(2).max(1) as usize;
-        let all: Vec<usize> = (0..items.len()).collect();
-        pages = all.chunks(per).map(<[usize]>::to_vec).collect();
-        if pages.is_empty() {
-            pages.push(Vec::new());
+        app.bar_pages = pages.len();
+        app.bar_page = app.bar_page.min(pages.len() - 1);
+        let mut x = r.x;
+        for (s, a) in left {
+            let w = put(buf, x, r.y, &s, (r.right() - x) as usize, button_style());
+            app.hits.push((Rect::new(x, r.y, w as u16, 1), a));
+            x += w as u16 + 1;
         }
-    }
-    app.bar_page = app.bar_page.min(pages.len() - 1);
-    let page_label = format!("{}/{}", app.bar_page + 1, pages.len());
-
-    fn put(buf: &mut Buffer, hits: &mut Vec<(Rect, Hit)>, x: u16, y: u16, text: &str, st: Style, hit: Hit) -> u16 {
-        let w = swidth(text) as u16;
-        buf.set_string(x, y, text, st);
-        hits.push((Rect::new(x, y, w, 1), hit));
-        x + w
-    }
-    let style_for = |i: usize, shift: bool| match items[i].action {
-        BarAction::ShiftLatch if shift => latched,
-        _ if !items[i].enabled => off,
-        _ => on,
-    };
-
-    let mut hits = Vec::new();
-    if horizontal {
-        let y = r.y;
-        let mut x = put(buf, &mut hits, r.x, y, " < ", ctrl, Hit::PrevPage) + 1;
+        let limit = r.x as usize + left_w + 2 + inner;
         for &i in &pages[app.bar_page] {
-            let text = format!(" {} ", items[i].label);
-            let hit = Hit::Action { action: items[i].action, enabled: items[i].enabled };
-            x = put(buf, &mut hits, x, y, &text, style_for(i, app.shift), hit) + 1;
+            let it = &items[i];
+            let (k, d) = item_text(it);
+            let start = x;
+            let room = limit.saturating_sub(x as usize);
+            let w1 = put(buf, x + 1, r.y, &k, room.saturating_sub(1), key_style(it.send.is_some()));
+            x += 1 + w1 as u16;
+            let w2 = put(buf, x, r.y, &d, limit.saturating_sub(x as usize), bar_style());
+            x += w2 as u16;
+            if let Some(k) = it.send {
+                app.hits.push((Rect::new(start, r.y, x - start, 1), Action::Key(k)));
+            }
         }
-        let right = r.right();
-        let info = format!("{page_label} ");
-        let info_x = right.saturating_sub(6 + swidth(&info) as u16);
-        if info_x > x {
-            buf.set_string(info_x, y, &info, bg);
-        }
-        put(buf, &mut hits, right - 6, y, " > ", ctrl, Hit::NextPage);
-        put(buf, &mut hits, right - 3, y, " @ ", ctrl, Hit::CyclePos);
+        let next = format!(" {}/{} F8▶ ", app.bar_page + 1, app.bar_pages);
+        let pos = format!(" {pos_label} ");
+        let mut x = r.right().saturating_sub((str_width(&next) + 1 + str_width(&pos)) as u16);
+        let w = put(buf, x, r.y, &next, str_width(&next), button_style());
+        app.hits.push((Rect::new(x, r.y, w as u16, 1), Action::BarNext));
+        x += w as u16 + 1;
+        let w = put(buf, x, r.y, &pos, str_width(&pos), button_style());
+        app.hits.push((Rect::new(x, r.y, w as u16, 1), Action::BarMove));
     } else {
-        put(buf, &mut hits, r.x, r.y, " < ", ctrl, Hit::PrevPage);
-        put(buf, &mut hits, r.x + 4, r.y, " @ ", ctrl, Hit::CyclePos);
-        buf.set_string(r.x + 8, r.y, &page_label, bg);
-        for (row, &i) in pages[app.bar_page].iter().enumerate() {
-            let y = r.y + 1 + row as u16;
-            let st = style_for(i, app.shift);
-            let text = format!(" {:<w$}", items[i].label, w = (r.width as usize).saturating_sub(2));
-            buf.set_stringn(r.x, y, &text, r.width as usize, st);
-            hits.push((Rect::new(r.x, y, r.width, 1), Hit::Action { action: items[i].action, enabled: items[i].enabled }));
+        let width = r.width as usize;
+        let rows = (r.height as usize).saturating_sub(4).max(1);
+        app.bar_pages = items.len().div_ceil(rows).max(1);
+        app.bar_page = app.bar_page.min(app.bar_pages - 1);
+        let mut line = |y: u16, s: &str, a: Action| {
+            fill(buf, Rect::new(r.x, y, r.width, 1), button_style());
+            put(buf, r.x, y, s, width, button_style());
+            app.hits.push((Rect::new(r.x, y, r.width, 1), a));
+        };
+        line(r.y, &format!(" {pos_label}"), Action::BarMove);
+        line(r.y + 1, " ▲F7", Action::BarPrev);
+        line(r.bottom() - 2, &format!(" ▼F8 {}/{}", app.bar_page + 1, app.bar_pages), Action::BarNext);
+        line(r.bottom() - 1, &format!(" {pos_label}"), Action::BarMove);
+        for (n, it) in items.iter().skip(app.bar_page * rows).take(rows).enumerate() {
+            let y = r.y + 2 + n as u16;
+            let (k, d) = item_text(it);
+            let w1 = put(buf, r.x + 1, y, &k, width.saturating_sub(1), key_style(it.send.is_some()));
+            let x = r.x + 1 + w1 as u16;
+            put(buf, x, y, &d, width.saturating_sub(1 + w1), bar_style());
+            if let Some(k) = it.send {
+                app.hits.push((Rect::new(r.x, y, r.width, 1), Action::Key(k)));
+            }
         }
-        put(buf, &mut hits, r.x, r.bottom() - 1, " > ", ctrl, Hit::NextPage);
     }
-    app.hits = hits;
 }
 
-fn draw_status(buf: &mut Buffer, r: Rect, app: &App) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VRow {
+    /// Document line, grapheme range, first segment of the line.
+    Line(usize, usize, usize, bool),
+    /// Window row; the last one is its status row.
+    Win(usize),
+}
+
+#[derive(Default)]
+struct TextOut {
+    doc_cursor: Option<(u16, u16)>,
+    win_cursor: Option<(u16, u16)>,
+    win_status: Option<Rect>,
+}
+
+fn draw_text(buf: &mut Buffer, app: &mut App, area: Rect) -> TextOut {
+    let mut out = TextOut::default();
     let ed = &app.ed;
-    let st = Style::default().add_modifier(Modifier::REVERSED);
-    let l = ed.lang;
-    let mode = match ed.ui_state() {
-        UiState::Navigate => l.pick("NAVIGATE", "탐색"),
-        UiState::Delete => l.pick("DELETE", "삭제"),
-        UiState::Duplicate => l.pick("DUPLICATE", "복제"),
-        UiState::WindowActive => l.pick("WINDOW:INPUT", "창:입력"),
-        UiState::WindowWaiting => l.pick("WINDOW:WAITING", "창:대기"),
-        UiState::WindowSearching => l.pick("WINDOW:SEARCH", "창:검색"),
-        UiState::Prompt => l.pick("PROMPT", "입력창"),
-        UiState::SnippetMenu => l.pick("SNIPPETS", "스니펫"),
+    let lines = ed.doc().lines();
+    let n = lines.len();
+    let gutter = n.to_string().len().max(3) + 2;
+    if (area.width as usize) <= gutter + 4 || area.height < 3 {
+        return out;
+    }
+    let tw = area.width as usize - gutter;
+    let th = area.height as usize;
+    let wrap = ed.wrap;
+    let win = ed.window.as_ref().filter(|w| w.phase != Phase::Searching);
+    let focus = win.map(|w| w.anchor.line).unwrap_or(ed.cursor.line).min(n - 1);
+
+    // Horizontal scroll follows the cursor when lines are not wrapped.
+    if wrap {
+        app.hscroll = 0;
+    } else {
+        let cx = width_to(&lines[ed.cursor.line], ed.cursor.col);
+        if cx < app.hscroll {
+            app.hscroll = cx;
+        } else if cx >= app.hscroll + tw {
+            app.hscroll = cx + 1 - tw;
+        }
+    }
+    let hs = app.hscroll;
+    let segs = |l: usize| -> Vec<(usize, usize)> {
+        if wrap {
+            wrap_segments(&lines[l], tw)
+        } else {
+            vec![(0, glen(&lines[l]))]
+        }
     };
-    let name = ed
-        .path
-        .as_deref()
-        .map(|p| std::path::Path::new(p).file_name().map_or(p.to_owned(), |n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| l.pick("[scratch]", "[새 문서]").into());
-    let mut left = format!(
-        " {mode} │ {name}{} │ {}:{} │ {}",
-        if ed.dirty { " [+]" } else { "" },
-        ed.cursor.line + 1,
-        ed.cursor.col + 1,
-        if ed.wrap { "wrap" } else { "nowrap" },
-    );
-    if ed.mode == Mode::Duplicate {
-        left.push_str(&format!(" │ {} {}", l.pick("markers", "마커"), ed.duplicate_targets().len()));
+    let rows_between = |a: usize, b: usize| -> usize { (a..=b).map(|l| segs(l).len()).sum() };
+
+    // Window size: content rows (capped to the screen) plus the status row.
+    let h = win.map(|w| w.rows.min(th.saturating_sub(2).max(1)) + 1).unwrap_or(0);
+
+    if app.top > focus {
+        app.top = focus;
     }
-    if let Some(h) = &app.highlighter {
-        left.push_str(&format!(" │ {}", h.syntax.name));
+    while app.top < focus && rows_between(app.top, focus) > th {
+        app.top += 1;
     }
-    if app.shift {
-        left.push_str(" │ SHIFT");
+    let mut above = false;
+    if h > 0 {
+        let end = rows_between(app.top, focus);
+        let start = end - segs(focus).len();
+        if end + h > th {
+            if start >= h {
+                above = true;
+            } else {
+                while app.top < focus && rows_between(app.top, focus) + h > th {
+                    app.top += 1;
+                }
+            }
+        }
     }
-    let msg = ed.message.clone().unwrap_or_else(|| l.pick("Q: quit", "Q: 종료").into());
-    let line = format!("{left} │ {msg}");
-    buf.set_string(r.x, r.y, " ".repeat(r.width as usize), st);
-    buf.set_stringn(r.x, r.y, &line, r.width as usize, st);
+
+    let mut rows: Vec<VRow> = Vec::new();
+    let win_rows = (0..h).map(VRow::Win);
+    for l in app.top..n {
+        if l == focus && above {
+            rows.extend(win_rows.clone());
+        }
+        for (i, (a, b)) in segs(l).into_iter().enumerate() {
+            rows.push(VRow::Line(l, a, b, i == 0));
+        }
+        if l == focus && h > 0 && !above {
+            rows.extend(win_rows.clone());
+        }
+        if rows.len() >= th + h && l >= focus {
+            break;
+        }
+    }
+    if above {
+        rows.drain(..h);
+    }
+    rows.truncate(th);
+
+    // Window placement: its top-left corner is under the anchor; when the
+    // window does not fit to the right, its top-right corner is used.
+    let (wx, ww) = match win {
+        Some(w) => {
+            let line = &lines[w.anchor.line];
+            let ax = if wrap {
+                let (a, _) = segs(w.anchor.line)
+                    .into_iter()
+                    .rfind(|(a, _)| *a <= w.anchor.col)
+                    .unwrap_or((0, 0));
+                width_to(line, w.anchor.col) - width_to(line, a)
+            } else {
+                width_to(line, w.anchor.col).saturating_sub(hs)
+            }
+            .min(tw - 1);
+            let want = ed.config.width;
+            if want == 0 {
+                if tw - ax >= 12 {
+                    (ax, tw - ax)
+                } else {
+                    let ww = tw.min(24);
+                    ((ax + 1).saturating_sub(ww), ww)
+                }
+            } else {
+                let ww = want.min(tw);
+                if ax + ww <= tw {
+                    (ax, ww)
+                } else {
+                    ((ax + 1).saturating_sub(ww), ww)
+                }
+            }
+        }
+        None => (0, 0),
+    };
+    let wx_abs = area.x + (gutter + wx) as u16;
+
+    let syn = app.syntax.and_then(|i| app.syntaxes.get(i));
+    let mut class_cache: HashMap<usize, Style> = HashMap::new();
+    let markers = if ed.mode == witmed_core::Mode::Duplicate { ed.markers() } else { Vec::new() };
+    let hits = ed.search_hits();
+    let mut spans_line: Option<(usize, Vec<witmed_core::syntax::Span>)> = None;
+
+    for (y, row) in rows.iter().enumerate() {
+        let y = area.y + y as u16;
+        match *row {
+            VRow::Line(l, a, b, first) => {
+                let line = &lines[l];
+                // Gutter: mark column and line number.
+                let gstyle = Style::default().fg(Color::Indexed(242));
+                if first {
+                    let (mark, ms) = if ed.delete_marks.contains(&l) {
+                        ("x", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD))
+                    } else if markers.iter().any(|m| m.line == l) {
+                        ("▸", Style::default().fg(Color::LightGreen))
+                    } else {
+                        (" ", gstyle)
+                    };
+                    put(buf, area.x, y, mark, 1, ms);
+                    let num = format!("{:>w$} ", l + 1, w = gutter - 2);
+                    put(buf, area.x + 1, y, &num, gutter - 1, gstyle);
+                }
+                if ed.delete_marks.contains(&l) {
+                    fill(buf, Rect::new(area.x + gutter as u16, y, tw as u16, 1), Style::default().bg(Color::Indexed(52)));
+                }
+                if let Some(id) = app.syntax {
+                    if spans_line.as_ref().map(|(sl, _)| *sl) != Some(l) {
+                        let sp = app.hl.line(&app.syntaxes, id, ed.version(), lines, l);
+                        spans_line = Some((l, sp));
+                    }
+                }
+                let spans: &[witmed_core::syntax::Span] = match &spans_line {
+                    Some((sl, sp)) if *sl == l && syn.is_some() => sp,
+                    _ => &[],
+                };
+                let mut cx = 0usize; // cells from segment start (before scroll)
+                let base_x = area.x + gutter as u16;
+                for (col, (byte, g)) in line.grapheme_indices(true).enumerate().skip(a).take(b - a) {
+                    let w = gw(g);
+                    let mut st = if ed.delete_marks.contains(&l) { Style::default().bg(Color::Indexed(52)) } else { Style::default() };
+                    if let Some(s) = spans.iter().find(|s| s.start <= byte && byte < s.end) {
+                        let syn = syn.expect("spans imply a syntax");
+                        let cs = *class_cache.entry(s.class).or_insert_with(|| class_style(syn, syn.class_name(s.class)));
+                        st = st.patch(cs);
+                    }
+                    let p = Pos::new(l, col);
+                    if hits.iter().any(|(s, e)| *s <= p && p < *e) {
+                        st = st.bg(Color::Yellow).fg(Color::Black);
+                    }
+                    if markers.contains(&p) {
+                        st = st.bg(Color::Green).fg(Color::Black);
+                    }
+                    if cx >= hs && cx - hs + w <= tw {
+                        put(buf, base_x + (cx - hs) as u16, y, g, w, st);
+                    }
+                    cx += w;
+                }
+                if a == b && markers.contains(&Pos::new(l, a)) && hs == 0 {
+                    put(buf, base_x, y, " ", 1, Style::default().bg(Color::Green));
+                }
+                let c = ed.cursor;
+                let last_seg = b == glen(line);
+                if c.line == l && c.col >= a && (c.col < b || last_seg) {
+                    let x = width_to(line, c.col) - width_to(line, a);
+                    if x >= hs && x - hs < tw {
+                        out.doc_cursor = Some((base_x + (x - hs) as u16, y));
+                    }
+                }
+            }
+            VRow::Win(i) => {
+                let w = win.expect("window rows imply a window");
+                let r = Rect::new(wx_abs, y, ww as u16, 1);
+                if i + 1 == h {
+                    let st = Style::default().bg(WIN_STATUS_BG).fg(Color::White);
+                    fill(buf, r, st);
+                    put(buf, r.x, y, &format!(" {}", ed.window_status()), ww, st);
+                    out.win_status = Some(r);
+                    continue;
+                }
+                let st = Style::default().bg(WIN_BG).fg(Color::White);
+                fill(buf, r, st);
+                let content = h - 1;
+                let wtop = if w.cur.line >= content { w.cur.line + 1 - content } else { 0 };
+                let li = wtop + i;
+                let Some(text) = w.lines.get(li) else { continue };
+                let cur_x = width_to(&w.lines[w.cur.line], w.cur.col);
+                let whs = if cur_x + 1 >= ww { cur_x + 2 - ww } else { 0 };
+                let mut cx = 0usize;
+                for g in text.graphemes(true) {
+                    let gwid = gw(g);
+                    if cx >= whs && cx - whs + gwid <= ww {
+                        put(buf, r.x + (cx - whs) as u16, y, g, gwid, st);
+                    }
+                    cx += gwid;
+                }
+                if w.phase == Phase::Active && li == w.cur.line {
+                    out.win_cursor = Some((r.x + (cur_x - whs) as u16, y));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn draw_status(buf: &mut Buffer, app: &App, r: Rect, _win_status: Option<Rect>) {
+    let ed = &app.ed;
+    let st = Style::default().bg(Color::Indexed(238)).fg(Color::White);
+    fill(buf, r, st);
+    let name = ed.path().map(str::to_string).unwrap_or_else(|| ed.lang.pick("[scratch]", "[스크래치]").to_string());
+    let dirty = if ed.is_dirty() { " [+]" } else { "" };
+    let left = format!(" {} │ {name}{dirty}", ed.mode_label());
+    let mut right = String::new();
+    if let Some(s) = app.syntax_name() {
+        right.push_str(s);
+        right.push_str("  ");
+    }
+    if ed.wrap {
+        right.push_str(ed.lang.pick("wrap  ", "줄바꿈  "));
+    }
+    right.push_str(&format!("{}:{} ", ed.cursor.line + 1, ed.cursor.col + 1));
+    let width = r.width as usize;
+    let used = put(buf, r.x, r.y, &left, width, st.add_modifier(Modifier::BOLD));
+    let rw = str_width(&right);
+    if let Some(m) = &ed.message {
+        let room = width.saturating_sub(used + rw + 3);
+        put(buf, r.x + used as u16 + 2, r.y, m, room, st.fg(Color::LightYellow));
+    }
+    if used + rw < width {
+        put(buf, r.right() - rw as u16, r.y, &right, rw, st);
+    }
+}
+
+fn draw_completion(f: &mut Frame, area: Rect, x: u16, y: u16, items: &[String], index: usize) {
+    const MAX: usize = 8;
+    let shown_n = items.len().min(MAX);
+    let first = if index >= MAX { index + 1 - MAX } else { 0 };
+    let w = items.iter().map(|s| str_width(s)).max().unwrap_or(1).min(area.width as usize - 2) + 2;
+    let h = shown_n as u16;
+    let below = y + 1 + h <= area.bottom();
+    let top = if below { y + 1 } else { y.saturating_sub(h).max(area.y) };
+    let left = x.min(area.right().saturating_sub(w as u16));
+    let r = Rect::new(left, top, w as u16, h);
+    f.render_widget(Clear, r);
+    let buf = f.buffer_mut();
+    for (n, item) in items.iter().enumerate().skip(first).take(shown_n) {
+        let st = if n == index {
+            Style::default().bg(Color::LightYellow).fg(Color::Black)
+        } else {
+            Style::default().bg(Color::Indexed(239)).fg(Color::White)
+        };
+        let yy = top + (n - first) as u16;
+        fill(buf, Rect::new(left, yy, w as u16, 1), st);
+        put(buf, left + 1, yy, item, w - 2, st);
+    }
+}
+
+fn draw_menu(f: &mut Frame, app: &App, area: Rect, index: usize) {
+    let ed = &app.ed;
+    let w = (area.width * 3 / 4).max(20).min(area.width);
+    let h = (area.height * 3 / 4).max(6).min(area.height);
+    let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    f.render_widget(Clear, r);
+    let title = ed.lang.pick(" Snippets — x/d delete, q/esc close ", " 스니펫 — x/d 삭제, q/esc 닫기 ");
+    let block = Block::default().borders(Borders::ALL).title(title);
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let names: Vec<&String> = ed.snippets().keys().collect();
+    let list_h = (inner.height as usize / 2).max(1);
+    let first = if index >= list_h { index + 1 - list_h } else { 0 };
+    let mut out: Vec<Line> = Vec::new();
+    for (i, n) in names.iter().enumerate().skip(first).take(list_h) {
+        let st = if i == index { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default() };
+        out.push(Line::styled(format!(" {n}"), st));
+    }
+    while out.len() < list_h {
+        out.push(Line::raw(""));
+    }
+    out.push(Line::styled("─".repeat(inner.width as usize), Style::default().fg(Color::Indexed(242))));
+    if let Some(name) = names.get(index) {
+        for l in ed.snippets()[*name].lines() {
+            out.push(Line::raw(l.replace('\t', "    ")));
+        }
+    }
+    f.render_widget(Paragraph::new(out), inner);
 }
 
 #[cfg(test)]
@@ -584,136 +653,100 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
-    use witmed_core::{Document, Key, MemoryStorage};
+    use witmed_core::syntax::SyntaxSet;
+    use witmed_core::{Editor, Key, Lang, MemoryStorage};
 
-    fn screen(app: &mut App, w: u16, h: u16) -> String {
-        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| draw(f, app)).unwrap();
-        let buf = term.backend().buffer().clone();
-        // Skip the trailing cell of each double-width character.
+    fn app(text: &str, path: &str) -> App {
+        let mut st = MemoryStorage::default();
+        st.files.insert(path.into(), text.into());
+        let mut ed = Editor::new(Box::new(st), Lang::En);
+        ed.open(path);
+        let mut a = App::new(ed, SyntaxSet::builtin());
+        a.refresh_syntax();
+        a
+    }
+
+    fn screen(a: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, a)).unwrap();
+        let buf = t.backend().buffer().clone();
         (0..h)
             .map(|y| {
-                let mut row = String::new();
-                let mut x = 0;
-                while x < w {
+                let mut s = String::new();
+                let mut skip = 0;
+                for x in 0..w {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
                     let sym = buf[(x, y)].symbol();
-                    row.push_str(sym);
-                    x += (sym.width() as u16).max(1);
+                    skip = UnicodeWidthStr::width(sym).saturating_sub(1);
+                    s.push_str(sym);
                 }
-                row
+                s
             })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn app(text: &str) -> App {
-        App::new(Editor::new(Document::parse(text), Some("t.txt".into()), Box::new(MemoryStorage::default())))
+            .collect()
     }
 
     #[test]
-    fn renders_navigation_screen() {
-        let mut a = app("hello 한글\nworld\n");
-        let s = screen(&mut a, 60, 10);
-        assert!(s.contains("hello"));
-        assert!(s.contains("NAVIGATE"), "English is the default: {s}");
-        assert!(s.contains(" w "));
+    fn wrap_segments_respect_width() {
+        assert_eq!(wrap_segments("abcdef", 4), vec![(0, 4), (4, 6)]);
+        assert_eq!(wrap_segments("한글한글", 5), vec![(0, 2), (2, 4)]);
+        assert_eq!(wrap_segments("", 5), vec![(0, 0)]);
     }
 
     #[test]
-    fn renders_in_korean() {
-        let mut a = app("hello\n");
-        a.ed.lang = witmed_core::Lang::Ko;
-        let s = screen(&mut a, 60, 10);
-        assert!(s.contains("탐색"), "{s}");
-        a.key(Key::Char('w'));
-        let s = screen(&mut a, 60, 10);
-        assert!(s.contains("창 · 입력"), "{s}");
+    fn window_is_inline_below_the_anchor_and_pushes_lines_down() {
+        let mut a = app("one\ntwo\nthree\n", "t.txt");
+        a.act(Action::Key(Key::Char('j')));
+        a.act(Action::Key(Key::Char('w')));
+        let s = screen(&mut a, 60, 12);
+        // row 0 is the bar; rows 1.. are text.
+        assert!(s[2].contains("two"), "{s:#?}");
+        assert!(s[4].contains("lines 1"), "{s:#?}"); // window: 1 content row + status row
+        assert!(s[5].contains("three"), "{s:#?}");
+        assert!(s[0].contains("i") || s[0].contains("F2"), "{s:#?}");
     }
 
     #[test]
-    fn renders_window_and_prompt_in_every_bar_position() {
-        let mut a = app("one\ntwo\n");
-        a.key(Key::Char('w'));
-        for c in "abc".chars() {
-            a.key(Key::Char(c));
+    fn window_flips_to_other_corners_near_the_edges() {
+        let text: String = (0..20).map(|i| format!("a{i}\n")).collect();
+        let mut a = app(&text, "t.txt");
+        for _ in 0..7 {
+            a.act(Action::Key(Key::Char('j')));
         }
-        for _ in 0..4 {
-            let s = screen(&mut a, 60, 14);
-            assert!(s.contains("window · input"), "{s}");
-            assert!(s.contains("abc"));
-            a.bar_pos = a.bar_pos.next();
-        }
-        a.key(Key::ForceNewline);
-        a.key(Key::Char('.'));
-        a.key(Key::Enter);
-        a.key(Key::Char('b'));
-        let s = screen(&mut a, 60, 14);
-        assert!(s.contains("Characters to take"), "{s}");
-    }
+        a.act(Action::Key(Key::Char('w')));
+        // 10 rows: bar, 8 text rows, status. Line a7 is on the last text row,
+        // so the window opens above it and the lines above move up.
+        let s = screen(&mut a, 40, 10);
+        assert!(s[8].contains("a7"), "{s:#?}");
+        assert!(s[7].contains("lines 1"), "{s:#?}");
+        assert!(s[1].contains("a2"), "{s:#?}");
 
-    fn frame(app: &mut App, w: u16, h: u16) -> Buffer {
-        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| draw(f, app)).unwrap();
-        term.backend().buffer().clone()
-    }
-
-    fn app_at(path: &str, text: &str) -> App {
-        App::new(Editor::new(Document::parse(text), Some(path.into()), Box::new(MemoryStorage::default())))
+        let mut a = app(&format!("{}\n", "x".repeat(35)), "t.txt");
+        a.ed.config.width = 20;
+        a.act(Action::Key(Key::Char('-')));
+        a.act(Action::Key(Key::Char('w')));
+        // gutter 5 + text 35 = 40 columns; the window's right edge meets the cursor.
+        let s = screen(&mut a, 40, 8);
+        assert_eq!(&s[3][20..27], " lines ", "{s:#?}");
     }
 
     #[test]
-    fn highlights_in_navigation_mode_only() {
-        // Row 0 is the button bar; the document starts on row 1.
-        let mut a = app_at("main.rs", "fn main() { let s = \"hi\"; } // done\n");
-        let buf = frame(&mut a, 60, 8);
-        assert_eq!(buf[(0, 1)].fg, Color::LightMagenta, "fn is a keyword");
-        assert_eq!(buf[(20, 1)].fg, Color::LightGreen, "inside the string");
-        assert_eq!(buf[(30, 1)].fg, Color::DarkGray, "inside the comment");
-        assert!(screen(&mut a, 60, 8).contains("Rust"), "status shows the syntax");
-
-        a.key(Key::Char('d')); // delete mode: plain text
-        let buf = frame(&mut a, 60, 8);
-        assert_eq!(buf[(0, 1)].fg, Color::Reset);
+    fn bar_shows_navigation_keys_and_moves() {
+        let mut a = app("x\n", "t.txt");
+        let s = screen(&mut a, 120, 8);
+        assert!(s[0].contains("w:window"), "{}", s[0]);
+        assert!(s[0].contains("◀F7") && s[0].contains("F8▶"), "{}", s[0]);
+        a.act(Action::BarMove);
+        let s = screen(&mut a, 120, 8);
+        assert!(s[6].contains("w:window"), "{s:#?}");
     }
 
     #[test]
-    fn multiline_comment_and_unknown_files() {
-        let mut a = app_at("x.c", "/* a\nint b\n*/ int c;\n");
-        let buf = frame(&mut a, 60, 8);
-        assert_eq!(buf[(0, 2)].fg, Color::DarkGray, "second line is still a comment");
-        assert_eq!(buf[(3, 3)].fg, Color::LightCyan, "int after the comment is a type");
-
-        let mut a = app_at("notes.txt", "fn x\n");
-        let buf = frame(&mut a, 60, 8);
-        assert_eq!(buf[(0, 1)].fg, Color::Reset);
-        assert!(a.highlighter.is_none());
-    }
-
-    #[test]
-    fn style_overrides_and_colors() {
-        let syn = Syntax::from_xml(
-            r##"<syntax name="S" extensions="s"><style class="keyword" color="#102030"/><keywords class="keyword">k</keywords></syntax>"##,
-        )
-        .unwrap();
-        assert_eq!(class_styles(&syn)[0].fg, Some(Color::Rgb(0x10, 0x20, 0x30)));
-        assert_eq!(parse_color("LightRed"), Some(Color::LightRed));
-        assert_eq!(parse_color("pink"), None);
-    }
-
-    #[test]
-    fn bar_click_with_shift_latch() {
-        let mut a = app("x\n");
-        a.key(Key::Char('w'));
-        a.key(Key::Char('.'));
-        a.key(Key::Enter);
-        screen(&mut a, 80, 10);
-        let shift = a.hits.iter().find(|(_, h)| matches!(h, Hit::Action { action: BarAction::ShiftLatch, .. })).unwrap().0;
-        a.click(shift.x, shift.y);
-        assert!(a.shift);
-        // Bar "d" with shift latched opens the snippet menu (shift-d).
-        let d = a.hits.iter().find(|(_, h)| matches!(h, Hit::Action { action: BarAction::Key(Key::Char('d')), .. })).unwrap().0;
-        a.click(d.x, d.y);
-        assert_eq!(a.ed.ui_state(), UiState::SnippetMenu);
-        assert!(!a.shift);
+    fn syntax_is_detected_and_named() {
+        let mut a = app("fn main() {}\n", "m.rs");
+        let s = screen(&mut a, 80, 6);
+        assert!(s[5].contains("Rust"), "{}", s[5]);
     }
 }

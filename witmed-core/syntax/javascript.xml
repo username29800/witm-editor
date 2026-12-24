@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<syntax name="JavaScript" extensions="js mjs cjs jsx" shebang="node deno bun">
+  <region class="comment" start="//" end="$"/>
+  <region class="comment" start="/*" end="*/" multiline="true"/>
+  <region class="string" start="`" end="`" escape="\" multiline="true"/>
+  <region class="string" start="&quot;" end="&quot;" escape="\"/>
+  <region class="string" start="'" end="'" escape="\"/>
+  <keywords class="keyword">async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while with yield</keywords>
+  <keywords class="constant">null undefined true false NaN Infinity</keywords>
+  <keywords class="builtin">console window document globalThis Math JSON Object Array Promise String Number Boolean Map Set Symbol Error</keywords>
+  <pattern class="number" regex="[0-9][0-9a-zA-Z_.]*"/>
+</syntax>

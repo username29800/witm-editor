@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<syntax name="HTML" extensions="html htm xhtml vue svelte">
+  <region class="comment" start="&lt;!--" end="--&gt;" multiline="true"/>
+  <region class="preproc" start="&lt;!" end="&gt;"/>
+  <pattern class="tag" regex="&lt;/?[A-Za-z][\w-]*|/?&gt;"/>
+  <pattern class="attribute" regex="[A-Za-z_:@][\w:.-]*="/>
+  <pattern class="string" regex="&quot;[^&quot;]*&quot;|'[^']*'"/>
+  <pattern class="constant" regex="&amp;[A-Za-z#0-9]+;"/>
+</syntax>

@@ -1,13 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- witmed syntax definition: XML and HTML. -->
-<syntax name="XML/HTML" extensions="xml xsd xsl xslt svg html htm xhtml plist" word-chars="-:.">
+<syntax name="XML" extensions="xml xsd xsl xslt svg plist csproj vcxproj props targets xaml">
   <region class="comment" start="&lt;!--" end="--&gt;" multiline="true"/>
   <region class="string" start="&lt;![CDATA[" end="]]&gt;" multiline="true"/>
   <region class="preproc" start="&lt;?" end="?&gt;" multiline="true"/>
   <region class="preproc" start="&lt;!" end="&gt;"/>
-  <pattern class="tag" regex="&lt;/?[A-Za-z_][A-Za-z0-9_:.-]*"/>
-  <pattern class="tag" regex="/?&gt;"/>
-  <pattern class="property" regex="\b[A-Za-z_:][A-Za-z0-9_:.-]*\s*="/>
-  <region class="string" start="&quot;" end="&quot;"/>
-  <pattern class="constant" regex="&amp;[A-Za-z0-9#]+;"/>
+  <pattern class="tag" regex="&lt;/?[A-Za-z_][\w:.-]*|/?&gt;"/>
+  <pattern class="attribute" regex="[A-Za-z_][\w:.-]*="/>
+  <pattern class="string" regex="&quot;[^&quot;]*&quot;"/>
+  <pattern class="constant" regex="&amp;[A-Za-z#0-9]+;"/>
 </syntax>

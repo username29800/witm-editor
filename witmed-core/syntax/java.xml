@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<syntax name="Java" extensions="java">
+  <region class="comment" start="//" end="$"/>
+  <region class="comment" start="/*" end="*/" multiline="true"/>
+  <region class="string" start="&quot;&quot;&quot;" end="&quot;&quot;&quot;" multiline="true"/>
+  <region class="string" start="&quot;" end="&quot;" escape="\"/>
+  <pattern class="string" regex="'(\\.|[^\\'])+'"/>
+  <pattern class="preproc" regex="@[A-Za-z_][A-Za-z0-9_.]*"/>
+  <keywords class="keyword">abstract assert break case catch class const continue default do else enum exports extends final finally for goto if implements import instanceof interface module native new non-sealed package permits private protected public record requires return sealed static strictfp super switch synchronized this throw throws transient try var void volatile while yield</keywords>
+  <keywords class="type">boolean byte char double float int long short String Object Integer Long Double Boolean List Map Set</keywords>
+  <keywords class="constant">null true false</keywords>
+  <pattern class="type" regex="[A-Z][A-Za-z0-9_]*"/>
+  <pattern class="number" regex="[0-9][0-9a-zA-Z_.]*"/>
+</syntax>

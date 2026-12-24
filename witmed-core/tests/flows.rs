@@ -1,316 +1,296 @@
-use witmed_core::{Document, Editor, Key, Lang, MemoryStorage, Pos, UiState};
+use witmed_core::{Editor, Key, Lang, MemoryStorage, Mode, Phase, Pos, PromptKind};
 
-fn editor(text: &str) -> (Editor, MemoryStorage) {
-    let storage = MemoryStorage::default();
-    let ed = Editor::new(Document::parse(text), Some("dir/f.txt".into()), Box::new(storage.clone()));
-    (ed, storage)
+fn editor(text: &str) -> Editor {
+    let mut st = MemoryStorage::default();
+    st.files.insert("t.txt".into(), text.into());
+    let mut ed = Editor::new(Box::new(st), Lang::En);
+    ed.open("t.txt");
+    ed
 }
 
-fn keys(ed: &mut Editor, s: &str) {
+/// Sends characters; `\n` becomes Enter.
+fn typ(ed: &mut Editor, s: &str) {
     for c in s.chars() {
-        ed.handle(Key::Char(c));
+        ed.handle(if c == '\n' { Key::Enter } else { Key::Char(c) });
     }
 }
 
-fn lines(ed: &Editor) -> Vec<&str> {
-    ed.doc.lines().iter().map(String::as_str).collect()
+fn lines(ed: &Editor) -> Vec<String> {
+    ed.doc().lines().to_vec()
 }
 
-/// Type a window line and send Enter.
-fn line(ed: &mut Editor, s: &str) {
-    keys(ed, s);
+fn phase(ed: &Editor) -> Option<Phase> {
+    ed.window.as_ref().map(|w| w.phase)
+}
+
+#[test]
+fn insert_at_cursor_is_one_undo_step() {
+    let mut ed = editor("hello\n");
+    typ(&mut ed, "lw");
+    typ(&mut ed, "XY\n.\n");
+    assert_eq!(phase(&ed), Some(Phase::Waiting));
+    assert_eq!(ed.window.as_ref().unwrap().lines, ["XY"]);
+    typ(&mut ed, "i");
+    assert!(ed.window.is_none());
+    assert_eq!(ed.mode, Mode::Navigate);
+    assert_eq!(lines(&ed), ["hXYello"]);
+    typ(&mut ed, "u");
+    assert_eq!(lines(&ed), ["hello"]);
+    typ(&mut ed, "U");
+    assert_eq!(lines(&ed), ["hXYello"]);
+}
+
+#[test]
+fn escape_on_first_line_leaves_empty_window_and_append() {
+    let mut ed = editor("ab\ncd\n");
+    typ(&mut ed, "w.\n");
+    assert!(ed.window.as_ref().unwrap().is_empty());
+    typ(&mut ed, "e");
+    assert_eq!(phase(&ed), Some(Phase::Active));
+    typ(&mut ed, "!!\n.\na");
+    assert_eq!(lines(&ed), ["ab!!", "cd"]);
+}
+
+#[test]
+fn window_rows_grow_and_never_shrink() {
+    let mut ed = editor("\n");
+    typ(&mut ed, "w1\n2\n3");
+    assert_eq!(ed.window.as_ref().unwrap().rows, 3);
+    for _ in 0..4 {
+        ed.handle(Key::Backspace);
+    }
+    let w = ed.window.as_ref().unwrap();
+    assert_eq!(w.lines, ["1"]);
+    assert_eq!(w.rows, 3);
+}
+
+#[test]
+fn completion_list_keys() {
+    let mut ed = editor("alphabet alpine\n");
+    typ(&mut ed, "wal\n");
+    let items = ed.window.as_ref().unwrap().completion.as_ref().unwrap().items.clone();
+    assert_eq!(items, ["alphabet", "alpine"]);
+    typ(&mut ed, "fd");
+    assert_eq!(ed.window.as_ref().unwrap().lines, ["alpine"]);
+    // Enter inside the list leaves it and inserts a newline.
+    typ(&mut ed, " al\n");
+    assert!(ed.window.as_ref().unwrap().completion.is_some());
     ed.handle(Key::Enter);
-}
-
-#[test]
-fn window_insert_at_cursor() {
-    let (mut ed, _) = editor("hello\n");
-    keys(&mut ed, "w");
-    assert_eq!(ed.ui_state(), UiState::WindowActive);
-    line(&mut ed, "ab");
-    line(&mut ed, ".");
-    assert_eq!(ed.ui_state(), UiState::WindowWaiting);
-    keys(&mut ed, "i");
-    assert_eq!(lines(&ed), ["abhello"]);
-    assert_eq!(ed.ui_state(), UiState::Navigate);
-}
-
-#[test]
-fn append_multiline_at_line_end() {
-    let (mut ed, _) = editor("x\ny\n");
-    keys(&mut ed, "w");
-    line(&mut ed, "1");
-    line(&mut ed, "2");
-    line(&mut ed, ".");
-    keys(&mut ed, "a");
-    assert_eq!(lines(&ed), ["x1", "2", "y"]);
-}
-
-#[test]
-fn take_line_then_discard_deletes_line_and_undo_restores() {
-    let (mut ed, _) = editor("a\nb\nc\n");
-    keys(&mut ed, "j");
-    keys(&mut ed, "w");
-    line(&mut ed, ".");
-    keys(&mut ed, "r");
-    assert_eq!(lines(&ed), ["a", "", "c"]);
-    assert_eq!(ed.window.as_ref().unwrap().lines, ["b"]);
-    keys(&mut ed, "d");
-    assert_eq!(lines(&ed), ["a", "c"]);
-    // The whole window session is one undo step.
-    keys(&mut ed, "u");
-    assert_eq!(lines(&ed), ["a", "b", "c"]);
-    keys(&mut ed, "U");
-    assert_eq!(lines(&ed), ["a", "c"]);
-}
-
-#[test]
-fn undo_stack_has_no_branches() {
-    let (mut ed, _) = editor("a\n");
-    keys(&mut ed, "w");
-    line(&mut ed, "1");
-    line(&mut ed, ".");
-    keys(&mut ed, "i");
-    keys(&mut ed, "u");
-    keys(&mut ed, "w");
-    line(&mut ed, "2");
-    line(&mut ed, ".");
-    keys(&mut ed, "i");
-    assert_eq!(lines(&ed), ["2a"]);
-    keys(&mut ed, "U"); // redo stack was discarded
-    assert_eq!(lines(&ed), ["2a"]);
-}
-
-#[test]
-fn take_chars_appends_to_window_tail() {
-    let (mut ed, _) = editor("abcdef\n");
-    keys(&mut ed, "l");
-    keys(&mut ed, "w");
-    line(&mut ed, ".");
-    keys(&mut ed, "b");
-    assert_eq!(ed.ui_state(), UiState::Prompt);
-    line(&mut ed, "3");
-    assert_eq!(lines(&ed), ["aef"]);
-    assert_eq!(ed.window.as_ref().unwrap().lines, ["bcd"]);
-}
-
-#[test]
-fn escape_pattern_beats_completion() {
-    // ".gitignore" starts with "." and would otherwise capture Enter.
-    let (mut ed, _) = editor(".gitignore x\n");
-    keys(&mut ed, "w");
-    line(&mut ed, ".");
-    assert_eq!(ed.ui_state(), UiState::WindowWaiting);
-}
-
-#[test]
-fn completion_select_and_accept_with_backspace() {
-    let (mut ed, _) = editor("foobar fooqux\n");
-    keys(&mut ed, "w");
-    keys(&mut ed, "fo");
-    assert_eq!(ed.window.as_ref().unwrap().completion.items, ["foobar", "fooqux"]);
-    ed.handle(Key::Enter); // select next → first item
-    ed.handle(Key::Enter); // → second item
-    ed.handle(Key::Tab); // previous → first item
-    ed.handle(Key::Backspace); // accept
-    assert_eq!(ed.window.as_ref().unwrap().lines, ["foobar"]);
-    // Shift/mod-enter bypasses completion.
-    keys(&mut ed, " fo");
+    assert_eq!(ed.window.as_ref().unwrap().lines, ["alpine al", ""]);
+    // Backspace leaves the list without editing.
+    typ(&mut ed, "alp\n");
+    ed.handle(Key::Backspace);
+    assert!(ed.window.as_ref().unwrap().completion.is_none());
+    assert_eq!(ed.window.as_ref().unwrap().lines[1], "alp");
+    // Mod-Enter skips completion.
     ed.handle(Key::ForceNewline);
-    assert_eq!(ed.window.as_ref().unwrap().lines, ["foobar fo", ""]);
+    assert_eq!(ed.window.as_ref().unwrap().lines.len(), 3);
+}
+
+#[test]
+fn window_emacs_navigation() {
+    let mut ed = editor("\n");
+    typ(&mut ed, "wabc");
+    ed.handle(Key::ForceNewline);
+    typ(&mut ed, "de");
+    ed.handle(Key::Ctrl('p'));
+    ed.handle(Key::Ctrl('a'));
+    ed.handle(Key::Ctrl('f'));
+    typ(&mut ed, "X");
+    ed.handle(Key::Ctrl('n'));
+    ed.handle(Key::Ctrl('e'));
+    ed.handle(Key::Ctrl('b'));
+    typ(&mut ed, "Y");
+    assert_eq!(ed.window.as_ref().unwrap().lines, ["aXbc", "dYe"]);
 }
 
 #[test]
 fn delete_mode_marks_and_deletes() {
-    let (mut ed, _) = editor("0\n1\n2\n3\n");
-    keys(&mut ed, "dxjjx");
+    let mut ed = editor("a\nb\nc\nd\n");
+    typ(&mut ed, "dxjjxkd");
+    assert_eq!(ed.delete_marks.iter().copied().collect::<Vec<_>>(), [0, 1, 2]);
+    typ(&mut ed, "x"); // unmark line 1
     ed.handle(Key::Enter);
-    assert_eq!(lines(&ed), ["1", "3"]);
-    assert_eq!(ed.ui_state(), UiState::Navigate);
-}
-
-#[test]
-fn duplicate_range_take_chars_strips_prefix() {
-    let (mut ed, _) = editor("# a\n# b\n# c\nd\n");
-    keys(&mut ed, "msjjd");
-    assert_eq!(ed.duplicate_targets().len(), 3);
-    keys(&mut ed, "w");
-    line(&mut ed, ".");
-    keys(&mut ed, "b");
-    line(&mut ed, "2");
+    assert_eq!(ed.mode, Mode::Navigate);
+    assert_eq!(lines(&ed), ["b", "d"]);
+    typ(&mut ed, "u");
     assert_eq!(lines(&ed), ["a", "b", "c", "d"]);
-    // r/b in the duplicate path do not fill the window.
-    assert_eq!(ed.window.as_ref().unwrap().lines, [""]);
-    keys(&mut ed, "d");
-    assert_eq!(ed.ui_state(), UiState::Duplicate);
 }
 
 #[test]
-fn duplicate_line_commands_dedupe_per_line() {
-    let (mut ed, _) = editor("xy\n");
-    keys(&mut ed, "m"); // duplicate mode
-    keys(&mut ed, "s"); // range marker at (0,0)
-    keys(&mut ed, "l");
-    keys(&mut ed, "r"); // cursor marker at (0,1), same line
-    keys(&mut ed, "w");
-    keys(&mut ed, "!");
-    ed.handle(Key::ForceNewline);
-    line(&mut ed, ".");
-    keys(&mut ed, "a");
-    assert_eq!(lines(&ed), ["xy!"]);
-    // i applies at each distinct position.
-    keys(&mut ed, "w");
-    keys(&mut ed, "_");
-    ed.handle(Key::ForceNewline);
-    line(&mut ed, ".");
-    keys(&mut ed, "i");
-    assert_eq!(lines(&ed), ["_x_y!"]);
+fn duplicate_range_insert_and_return() {
+    let mut ed = editor("a\nb\nc\nd\n");
+    typ(&mut ed, "msjjd");
+    assert_eq!(ed.markers(), [Pos::new(0, 0), Pos::new(1, 0), Pos::new(2, 0)]);
+    typ(&mut ed, "kkd"); // range changes, markers follow
+    assert_eq!(ed.markers(), [Pos::new(0, 0)]);
+    typ(&mut ed, "jjjdw> ");
+    ed.handle(Key::Esc);
+    typ(&mut ed, "i");
+    assert_eq!(lines(&ed), ["> a", "> b", "> c", "> d"]);
+    assert_eq!(ed.mode, Mode::Duplicate);
+    typ(&mut ed, "q");
+    assert_eq!(ed.mode, Mode::Navigate);
+    typ(&mut ed, "u");
+    assert_eq!(lines(&ed), ["a", "b", "c", "d"]);
 }
 
 #[test]
-fn duplicate_marker_toggle_and_no_marker_guard() {
-    let (mut ed, _) = editor("a\n");
-    keys(&mut ed, "mrr");
-    assert!(ed.duplicate_targets().is_empty());
-    keys(&mut ed, "w");
-    assert_eq!(ed.ui_state(), UiState::Duplicate);
-    assert!(ed.message.is_some());
-    keys(&mut ed, "q");
-    assert_eq!(ed.ui_state(), UiState::Navigate);
-}
-
-#[test]
-fn chained_search() {
-    let (mut ed, _) = editor("a b c a b d\n");
-    keys(&mut ed, "w");
-    keys(&mut ed, "a b");
-    ed.handle(Key::ForceNewline);
-    line(&mut ed, ".");
-    keys(&mut ed, "f");
-    assert_eq!(ed.ui_state(), UiState::WindowSearching);
-    assert_eq!(ed.cursor, Pos::new(0, 6));
-    keys(&mut ed, "f");
-    assert_eq!(ed.cursor, Pos::new(0, 8));
-    assert_eq!(ed.search_highlight, Some((Pos::new(0, 6), Pos::new(0, 9))));
-    keys(&mut ed, "f"); // no further "a", no wrap-around
-    assert_eq!(ed.cursor, Pos::new(0, 8));
-    keys(&mut ed, "F");
-    assert_eq!(ed.ui_state(), UiState::WindowWaiting);
-}
-
-#[test]
-fn repeat_last_navigation() {
-    let (mut ed, _) = editor("0\n1\n2\n3\n4\n5\n");
-    keys(&mut ed, "j");
-    keys(&mut ed, "r");
-    line(&mut ed, "3");
-    assert_eq!(ed.cursor.line, 4);
-}
-
-/// Make an edit so the buffer is dirty.
-fn dirty(ed: &mut Editor) {
-    keys(ed, "w");
-    line(ed, "x");
-    line(ed, ".");
-    keys(ed, "i");
-    assert!(ed.dirty);
-}
-
-#[test]
-fn quit_needs_confirmation_when_dirty() {
-    let (mut ed, _) = editor("a\n");
-    keys(&mut ed, "Q");
-    assert!(ed.quit, "clean buffer quits at once");
-
-    let (mut ed, _) = editor("a\n");
-    dirty(&mut ed);
-    keys(&mut ed, "Q");
-    assert!(!ed.quit);
-    assert!(ed.message.is_some());
-    keys(&mut ed, "j"); // any other key disarms
-    keys(&mut ed, "Q");
-    assert!(!ed.quit);
-    keys(&mut ed, "Q");
-    assert!(ed.quit);
-}
-
-#[test]
-fn new_scratch_buffer_resets_session() {
-    let (mut ed, _) = editor("a\nb\n");
-    dirty(&mut ed);
-    keys(&mut ed, "NN");
-    assert_eq!(lines(&ed), [""]);
-    assert_eq!(ed.path, None);
-    assert!(!ed.dirty);
-    keys(&mut ed, "u"); // history belongs to the old buffer
-    assert_eq!(lines(&ed), [""]);
-}
-
-#[test]
-fn open_file_by_path() {
-    let (mut ed, storage) = editor("a\n");
-    storage.0.borrow_mut().files.insert("dir/other.txt".into(), "one\r\ntwo\r\n".into());
-    keys(&mut ed, "O");
-    assert_eq!(ed.prompt.as_ref().unwrap().input, format!("dir{}", std::path::MAIN_SEPARATOR));
-    ed.prompt.as_mut().unwrap().input.clear();
-    line(&mut ed, "dir/other.txt");
-    assert_eq!(lines(&ed), ["one", "two"]);
-    assert_eq!(ed.path.as_deref(), Some("dir/other.txt"));
-
-    keys(&mut ed, "O");
-    ed.prompt.as_mut().unwrap().input.clear();
-    line(&mut ed, "missing.txt");
-    assert!(ed.message.as_deref().unwrap().contains("Could not open"));
-    assert_eq!(lines(&ed), ["one", "two"]);
-}
-
-#[test]
-fn messages_follow_language() {
-    let (mut ed, _) = editor("a\n");
-    assert_eq!(ed.lang, Lang::En);
-    keys(&mut ed, "u");
-    assert_eq!(ed.message.as_deref(), Some("Nothing to undo"));
-    ed.lang = Lang::Ko;
-    keys(&mut ed, "u");
-    assert_eq!(ed.message.as_deref(), Some("되돌릴 작업이 없습니다"));
-    keys(&mut ed, "r");
-    assert_eq!(ed.prompt.as_ref().unwrap().label, "반복 횟수");
-}
-
-#[test]
-fn file_commands_from_waiting_window() {
-    let (mut ed, _) = editor("a\n");
-    keys(&mut ed, "w");
-    line(&mut ed, ".");
-    keys(&mut ed, "q"); // plain q is not bound in the waiting state
-    assert_eq!(ed.ui_state(), UiState::WindowWaiting);
-    keys(&mut ed, "N");
-    assert_eq!(ed.ui_state(), UiState::Navigate);
+fn duplicate_cursor_markers_and_no_marker_guard() {
+    let mut ed = editor("abc\nabc\n");
+    typ(&mut ed, "mw");
     assert!(ed.window.is_none());
-    keys(&mut ed, "w");
-    line(&mut ed, ".");
-    keys(&mut ed, "Q");
+    assert!(ed.message.is_some());
+    typ(&mut ed, "lrjrkr"); // toggle (0,1) off again
+    assert_eq!(ed.markers(), [Pos::new(1, 1)]);
+    typ(&mut ed, "kr");
+    typ(&mut ed, "w-");
+    ed.handle(Key::Esc);
+    typ(&mut ed, "i");
+    assert_eq!(lines(&ed), ["a-bc", "a-bc"]);
+}
+
+#[test]
+fn duplicate_take_only_deletes() {
+    let mut ed = editor("abcd\nefgh\nij\n");
+    typ(&mut ed, "msjdw");
+    ed.handle(Key::Esc);
+    typ(&mut ed, "b2\n");
+    assert_eq!(lines(&ed), ["cd", "gh", "ij"]);
+    assert!(ed.window.as_ref().unwrap().is_empty());
+    typ(&mut ed, "r");
+    assert_eq!(lines(&ed), ["", "", "ij"]);
+    typ(&mut ed, "d"); // discarding on empty lines deletes them
+    assert_eq!(lines(&ed), ["ij"]);
+    assert_eq!(ed.mode, Mode::Duplicate);
+}
+
+#[test]
+fn take_line_then_discard_deletes_line() {
+    let mut ed = editor("x\ny\n");
+    typ(&mut ed, "w.\nr");
+    assert_eq!(lines(&ed), ["", "y"]);
+    assert_eq!(ed.window.as_ref().unwrap().lines, ["x"]);
+    typ(&mut ed, "d");
+    assert_eq!(lines(&ed), ["y"]);
+    typ(&mut ed, "u");
+    assert_eq!(lines(&ed), ["x", "y"]);
+}
+
+#[test]
+fn take_chars_then_append() {
+    let mut ed = editor("abcdef\n");
+    typ(&mut ed, "lw.\nb3\n");
+    assert_eq!(lines(&ed), ["aef"]);
+    assert_eq!(ed.window.as_ref().unwrap().lines, ["bcd"]);
+    typ(&mut ed, "a");
+    assert_eq!(lines(&ed), ["aefbcd"]);
+}
+
+#[test]
+fn chain_search() {
+    let mut ed = editor("foo bar\nx foo baz foo bar\n");
+    typ(&mut ed, "wfoo bar");
+    ed.handle(Key::Esc);
+    typ(&mut ed, "f");
+    assert_eq!(phase(&ed), Some(Phase::Searching));
+    assert_eq!(ed.cursor, Pos::new(1, 2));
+    typ(&mut ed, "f"); // "baz" != "bar": look for "foo" again
+    assert_eq!(ed.cursor, Pos::new(1, 10));
+    typ(&mut ed, "f"); // next word "bar" matches: chain extends
+    assert_eq!(ed.cursor, Pos::new(1, 14));
+    assert_eq!(ed.search_hits().len(), 2);
+    typ(&mut ed, "f"); // nothing further, no wrap
+    assert_eq!(ed.cursor, Pos::new(1, 14));
+    assert!(ed.message.is_some());
+    typ(&mut ed, "0F");
+    assert_eq!(phase(&ed), Some(Phase::Waiting));
+    assert_eq!(ed.window.as_ref().unwrap().anchor, Pos::new(1, 0));
+}
+
+#[test]
+fn snippets_save_load_append_delete() {
+    let mut ed = editor("\n");
+    typ(&mut ed, "whi");
+    ed.handle(Key::Esc);
+    typ(&mut ed, "sgreet\n");
+    assert_eq!(ed.snippets().get("greet").map(String::as_str), Some("hi"));
+    typ(&mut ed, "p\n");
+    assert_eq!(ed.window.as_ref().unwrap().lines, ["hihi"]);
+    typ(&mut ed, "e");
+    typ(&mut ed, "x");
+    ed.handle(Key::Esc);
+    typ(&mut ed, "l\n");
+    assert_eq!(ed.window.as_ref().unwrap().lines, ["hi"]);
+    typ(&mut ed, "Dx");
+    assert!(ed.snippets().is_empty());
+    assert!(ed.menu.is_none());
+}
+
+#[test]
+fn save_same_name_and_new_path() {
+    let mut ed = editor("a\n");
+    typ(&mut ed, "wz");
+    ed.handle(Key::Esc);
+    typ(&mut ed, "i");
+    typ(&mut ed, "w.\nS");
+    assert_eq!(ed.prompt.as_ref().unwrap().input, "t.txt");
+    ed.handle(Key::Enter);
+    assert!(!ed.is_dirty());
+    typ(&mut ed, "S");
+    for _ in 0..5 {
+        ed.handle(Key::Backspace);
+    }
+    typ(&mut ed, "u.txt\n");
+    assert_eq!(ed.prompt.as_ref().unwrap().kind, PromptKind::SaveDir("u.txt".into()));
+    for _ in 0..ed.prompt.as_ref().unwrap().input.len() {
+        ed.handle(Key::Backspace);
+    }
+    typ(&mut ed, "out\n");
+    assert!(ed.path().unwrap().ends_with("u.txt"));
+    assert!(ed.path().unwrap().starts_with("out"));
+}
+
+#[test]
+fn quit_guard_and_shift_toggle() {
+    let mut ed = editor("a\n");
+    typ(&mut ed, "wb");
+    ed.handle(Key::Esc);
+    ed.handle(Key::ShiftToggle);
+    assert!(ed.shift_latched());
+    typ(&mut ed, "s"); // becomes S
+    assert!(matches!(ed.prompt.as_ref().unwrap().kind, PromptKind::SaveName));
+    ed.handle(Key::Esc);
+    typ(&mut ed, "q");
+    assert!(!ed.quit);
+    typ(&mut ed, "q");
     assert!(ed.quit);
 }
 
 #[test]
-fn snippets_and_save() {
-    let (mut ed, storage) = editor("text\n");
-    keys(&mut ed, "w");
-    line(&mut ed, "snip");
-    line(&mut ed, ".");
-    keys(&mut ed, "s");
-    line(&mut ed, "greet");
-    assert_eq!(storage.0.borrow().snippets["greet"], "snip");
-    keys(&mut ed, "p");
-    line(&mut ed, "greet");
-    assert_eq!(ed.window.as_ref().unwrap().lines, ["snip", "snip"]);
-    keys(&mut ed, "i");
-    keys(&mut ed, "w");
-    line(&mut ed, ".");
-    keys(&mut ed, "S");
-    assert_eq!(ed.prompt.as_ref().unwrap().input, "f.txt");
-    ed.handle(Key::Enter);
-    assert_eq!(storage.0.borrow().files["dir/f.txt"], "snip\nsniptext\n");
-    assert!(!ed.dirty);
+fn repeat_wrap_and_file_commands() {
+    let mut ed = editor("1\n2\n3\n4\n5\n");
+    typ(&mut ed, "j");
+    typ(&mut ed, "r3\n");
+    assert_eq!(ed.cursor.line, 4);
+    typ(&mut ed, "e");
+    assert!(ed.wrap);
+    typ(&mut ed, "N");
+    assert_eq!(lines(&ed), [""]);
+    assert_eq!(ed.path(), None);
+    typ(&mut ed, "Ot.txt\n");
+    assert_eq!(lines(&ed).len(), 5);
+    typ(&mut ed, "Q");
+    assert!(ed.quit);
+}
+
+#[test]
+fn bar_lists_waiting_keys() {
+    let mut ed = editor("\n");
+    typ(&mut ed, "w");
+    ed.handle(Key::Esc);
+    let keys: Vec<String> = ed.bar_items().into_iter().map(|b| b.key).collect();
+    for k in ["i", "a", "f", "r", "b", "d", "s", "p", "e", "c", "l", "q", "n", "o", "D", "S", "shift"] {
+        assert!(keys.iter().any(|x| x == k), "{k} missing from {keys:?}");
+    }
 }

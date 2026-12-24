@@ -1,154 +1,214 @@
-# witmed — windowed-input text mode editor (prototype)
+# witmed — windowed-input text mode editor
 
-A Rust prototype of a modal line editor built around windowed editing.
-It runs in terminals on Windows and Unix-like systems (Linux, macOS, POSIX).
+A line editor built around **window-mode editing**: text is typed into a small
+inline window and then placed into the document with one-shot commands.
+witmed has a full text-mode interface, vi-style navigation (`hjkl0-`), its own
+modal editing, and syntax highlighting that can be extended with XML rule files.
+
+Targets Windows and Unix-like systems (Linux, macOS, other POSIX systems).
 
 ## Build and run
 
-```powershell
-cargo run --release -p witmed-tui -- file.txt
+```sh
+cargo build --release
+./target/release/witmed [--lang en|ko] [FILE]
 ```
 
-```powershell
-cargo test --workspace
-```
-
-- Open / new file / quit: `O` / `N` / `Q` (shift-o/n/q), in navigation mode and in the window waiting state. `Ctrl-Q` also quits.
-  With unsaved changes, press the same key a second time to go ahead.
-- Save: `S` (shift-s) in the window waiting state.
-
-## Language
-
-The UI is in English by default. Korean is also available:
-
-```powershell
-cargo run --release -p witmed-tui -- --lang ko file.txt
-```
-
-`--lang en|ko` picks the language for one run. The `WITMED_LANG` environment variable (`en` or `ko`, locale forms like `ko_KR.UTF-8` also work) sets it for every run; `--lang` wins over it.
-
-## Syntax highlighting
-
-In navigation mode the document is coloured according to its file name. Built-in definitions cover
-Rust, C/C++, Python, JSON, TOML, XML/HTML and Markdown. They are plain XML files in
-[`witmed-core/syntax/`](witmed-core/syntax/), compiled into the program, and double as examples.
-
-### Adding a language
-
-Write a definition file, then register it from the directory you will start witmed in:
-
-```powershell
-witmed --register-syntax syntax/lua.xml
-```
-
-```powershell
-witmed --list-syntax
-```
-
-```powershell
-witmed --unregister-syntax syntax/lua.xml
-```
-
-`--register-syntax` checks the file first and refuses one that doesn't parse. It records the path in
-`wmed_syntaxref.xml` in the **current directory**, creating that file if needed. At start-up witmed reads
-`wmed_syntaxref.xml` from the directory it was started in and loads every listed file.
-Relative paths are resolved against that directory. A registered definition wins over a built-in one for
-the same extension. A listed file that is missing or broken doesn't stop start-up; the status line reports
-it, and `--list-syntax` shows `OK` or the error for every entry.
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<syntax-references>
-  <syntax path="syntax/lua.xml"/>
-</syntax-references>
-```
-
-### Definition format
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<syntax name="Lua" extensions="lua" filenames="" word-chars="">
-  <style class="keyword" color="lightmagenta" bold="true"/>
-  <region class="comment" start="--[[" end="]]" multiline="true"/>
-  <region class="comment" start="--"/>
-  <region class="string" start="&quot;" end="&quot;" escape="\"/>
-  <keywords class="keyword">local function end if then else return</keywords>
-  <pattern class="number" regex="\b[0-9]+(\.[0-9]+)?\b"/>
-</syntax>
-```
-
-| Element / attribute | Meaning |
+| Option | Meaning |
 |---|---|
-| `<syntax name extensions filenames word-chars>` | `extensions` and `filenames` are lists separated by spaces or commas, matched case-insensitively. `word-chars` adds characters to letters, digits and `_` when deciding word boundaries |
-| `<region class start end escape multiline>` | Text from `start` to `end`. Without `end` it runs to the end of the line. `escape` skips the next character. `multiline="true"` lets an unclosed region continue on the next lines |
-| `<keywords class ignore-case>` | Whole words, separated by whitespace |
-| `<pattern class regex>` | A regular expression ([Rust `regex` syntax](https://docs.rs/regex/latest/regex/#syntax), no look-around). `^` means the start of the line |
-| `<style class color bold>` | Colour for a class: `#rrggbb` or `black red green yellow blue magenta cyan gray darkgray lightred lightgreen lightyellow lightblue lightmagenta lightcyan white` |
+| `--lang en\|ko` | UI language (English by default; `WITMED_LANG` works too) |
+| `--register-syntax FILE` | Check a syntax rule file and add it to `wmed_syntaxref.xml` |
+| `--unregister-syntax FILE` | Remove it from `wmed_syntaxref.xml` |
+| `--list-syntax` | List built-in and registered syntaxes |
+| `--help` | Usage |
 
-At each position the rules are tried in file order, and the first match wins. Rules never start inside a
-word. These class names have default colours: `keyword type string comment number constant function
-link tag attribute macro preproc property heading emphasis`. Any other class name needs a `<style>` to
-be visible. Remember to escape `&`, `<` and `"` in attributes as `&amp;`, `&lt;` and `&quot;`.
+A `FILE` that does not exist opens as an empty buffer bound to that path.
 
 ## Layout
 
-| Crate | Role |
+```
+ ⇄F6  ◀F7  w:window e:wrap r:repeat move …                1/2 F8▶  ⇄F6     ← button bar
+  1 fn main() {
+  2     let x = 1;                 ← cursor line (window anchor)
+        typed text                  ← window rows (shaded)
+        lines 1  chars 10  row 1 col 11     ← window status row
+  3 }                              ← covered lines move down
+ NAVIGATE │ src/main.rs [+]    message …                  Rust  2:9          ← status line
+```
+
+* **Button bar** — always visible and lists *every* key usable in the current
+  state as `key:function`. Buttons at both ends scroll pages (`F7`/`F8`) and
+  move the bar (`F6`), cycling top → bottom → right → left. Items can be clicked.
+* **Inline window** — opens on the line after the cursor with one input row and
+  a status row; each newline adds a row and the window never shrinks. Its top-left
+  corner sits under the cursor. Near the right edge the top-right corner is used,
+  near the bottom of the screen the window opens above the cursor line.
+* **Status line** — mode, file, unsaved mark, messages, syntax name, position.
+
+## Modes and keys
+
+### Navigation mode (default)
+
+| Key | Action |
 |---|---|
-| `witmed-core` | Buffer, branchless diff stack (undo/redo), mode state machine, chained search, completion, snippets, UI language, XML syntax definitions and highlighter. No terminal or file-system code (builds for `wasm32-unknown-unknown`) |
-| `witmed-tui` | crossterm + ratatui terminal frontend: key mapping, button bar (mouse), colours, atomic file saves, JSON snippet store, `wmed_syntaxref.xml`, command-line options |
+| `h j k l` / arrows | left, down, up, right |
+| `0` / `-` | first / last character of the line |
+| `w` | open a window at the cursor |
+| `e` | toggle line wrapping |
+| `r` | repeat the last movement N times (asks for N) |
+| `d` / `m` | delete mode / duplicate mode |
+| `u` / `U` | undo / redo |
+| `O` / `N` / `Q` | open a file (asks for a path) / new scratch buffer / quit |
 
-File I/O and snippet storage sit behind the `Storage` trait, so a GUI or web frontend can reuse the same core later.
+With unsaved changes, `O`, `N` and `Q` must be pressed twice in a row.
 
-## Keys
+### Window mode — typing
 
-| State | Keys |
+Anything typed goes into the window. `Ctrl-p/n/f/b` move to the previous row,
+next row, next column, previous column; `Ctrl-a`/`Ctrl-e` go to the start/end
+of the row. `Tab`, `Backspace`, arrows and `Esc` (stop typing) work as usual.
+
+A row that equals the **escape pattern** (default `.`, as in ed) followed by a
+newline is removed and the window goes to the waiting state.
+
+**Completion**: `Enter` after a partial word opens a list of words typed in this
+session (newest first) and words within 1 kB before and after the cursor
+(nearest first). In the list: `e` previous, `f` next, `d` insert,
+`Backspace` leave, `Enter` leave and insert a newline.
+`Shift-Enter` or `Ctrl/Alt/Super-Enter` (also `Ctrl-J`) inserts a newline without completion.
+
+### Window mode — waiting
+
+| Key | Action |
 |---|---|
-| Navigate | `hjkl0-`/arrows move, `w` window, `d` delete mode, `m` duplicate mode, `e` toggle wrap, `r` repeat last move, `u`/`U` undo/redo, `O` open, `N` new file, `Q` quit |
-| Window input | free typing, `Ctrl-p/n/f/b/a/e`, `.` + Enter on an empty line → waiting, Enter/Tab pick a suggestion, Backspace accepts it, mod-Enter forces a newline |
-| Window waiting | `i a f r b d s l p e c`, `D` (snippet menu), `S` (save), `Q`/`N`/`O` (quit, new file, open) |
-| Chained search | `f` next, `F`/Esc back to the window, `hjkl0-` |
-| Delete mode | `x`/`d` mark, Enter delete, `q` cancel |
-| Duplicate mode | `r` toggle cursor marker, `s`/`d` range, `w` window, `q` leave |
+| `i` | insert the window text at the cursor → navigation mode |
+| `a` | append it to the end of the cursor line → navigation mode |
+| `d` | discard the window; on an empty line the line itself is deleted → navigation mode |
+| `f` | keyword chain search (see below) |
+| `r` | move the cursor line into the window (the line becomes empty) |
+| `b` | move K characters from the cursor into the window (asks for K) |
+| `s` / `l` / `p` | save as snippet / replace with a snippet / append a snippet |
+| `D` | snippet menu: browse and delete |
+| `e` | type into the window again |
+| `c` | window settings: size (`WIDTHxROWS`, width 0 = to the edge) and escape pattern |
+| `S` | save the file |
+| `q` / `n` / `o` | quit / new buffer / open a file |
+| `shift` | one-shot shift button: the next key is upper-case |
 
-Which key combination arrives as mod-Enter depends on the terminal:
-Shift/Ctrl+Enter on Windows, Alt+Enter or Ctrl+J in ordinary Unix terminals. The bar's `mod-enter` button works everywhere.
+Deleting text is done by taking it into a window (`r`, `b`) and discarding the window.
 
-## Decisions for points the spec leaves open
+**Chain search (`f`)** hides the window and finds the window's first word after the
+cursor. Pressing `f` again extends the match to the next document word if it equals the
+next window word; otherwise it looks for the first word again after the last match.
+The cursor follows the matches and the search does not wrap around. `hjkl0-` move
+freely; `Esc` or `F` shows the window again at the cursor.
 
-| Point | Decision |
+**Saving (`S`)** asks for a file name, pre-filled with the open file's name. The same
+name saves in place; another name asks for a directory and saves there as a new file
+(an existing file needs a second `Enter` to be overwritten).
+
+### Delete mode
+
+`x`/`d` mark or unmark the cursor line, `Enter` deletes the marked lines (one undo
+step), `q` goes back. `hjkl0-` move.
+
+### Duplicate mode
+
+`r` toggles a cursor marker at the cursor; `s` and `d` place the src and dst
+markers, and every line in the src–dst range gets a marker at its start (moving
+either end redraws them). `w` opens a window whose result goes to **every marker**;
+there `r` and `b` only delete text at the markers. Finishing the window returns to
+duplicate mode; `q` returns to navigation mode. Without markers no window opens.
+
+## Syntax highlighting
+
+Built-in rule files (`witmed-core/syntax/*.xml`, compiled into the binary):
+
+| Family | Languages |
 |---|---|
-| Escape pattern vs. completion | If the line equals the escape pattern and no suggestion is selected yet, Enter leaves input |
-| Undo step | One window session (from `w` to `i`/`a`/`d`), or one Enter in delete mode |
-| Default window | 40×8, escape pattern `.` |
-| Length unit (`b`'s K, cursor) | Grapheme clusters |
-| Cursor after an edit | `i`: end of the inserted text; `a`: end of the appended text (kept within the line); line deletion: same line number |
-| Where `r` / `b` put text | `r` adds a new window line; `b` appends to the window's last line |
-| "Empty line" for `d` | The cursor line is empty when `d` is pressed |
-| What `r` repeats | The last `hjkl0-`/arrow move from any mode; stops early when the cursor can't move further |
-| Chained search | Whole-word match, starting just after the cursor, no wrap-around |
-| Duplicate-mode targets sharing a line | One edit per position; line commands (`a`, `r`, line deletion) once per line; overlapping `b` ranges merged |
-| `f` in a duplicate-mode window | Disabled (the cursor doesn't affect markers) |
-| Markers and insertion | Markers stay left of inserted text (so range markers stay at line start) |
-| Esc while typing in a window | Closes the suggestion list if open, otherwise goes to waiting without deleting a line |
-| Shift toggle | Applies to the next input, whether a bar click or a key press |
-| Text-field mode | Shown disabled in the terminal |
-| Tabs | Shown 4 columns wide |
-| Quit / new / open with unsaved changes | The same key must be pressed again right away (any other key cancels) |
-| `q`/`n`/`o` buttons in the waiting bar | Only the shifted forms are bound there, so the buttons send `Q`/`N`/`O` directly. Plain `q`/`n`/`o` keys do nothing there, so you can't quit by accident |
-| Open file | The prompt is pre-filled with the current file's folder. A missing file is not opened; an error is shown (for a new file, use `N` then `S`) |
-| New file (`N`) / open (`O`) | Cursor, undo history, markers and window are reset; the session's completion words are kept |
-| `Ctrl-Q` | Same as `Q` (kept as a shortcut) |
-| Language | English by default; Korean via `--lang ko` or `WITMED_LANG=ko`. No in-editor switch key (the spec has none) |
-| Where highlighting shows | Navigation mode, including while a window opened from it is on screen. Delete and duplicate modes show plain text so their marks stand out |
-| Choosing a syntax | By file name, then extension; chosen again when the path changes (open, new, save as). Files with no match stay plain |
-| Registering syntaxes | Through command-line options (the spec has no key for it). The reference file is only created when something is registered |
+| C-like | C, C++, C#, Objective-C |
+| JVM | Java, Kotlin |
+| System | Rust, Zig |
+| Service | JavaScript, TypeScript, Perl, Go |
+| Script | Shell (sh, bash, zsh), Python |
+| Markup | XML, HTML, Markdown |
+
+A syntax is chosen by file name, then extension, then the `#!` line.
+
+### Adding a language
+
+```sh
+witmed --register-syntax syntax/lua.xml
+```
+
+checks the file and records it in `wmed_syntaxref.xml` in the current directory;
+witmed reads that file at start-up and reports broken entries on the status line.
+Registered syntaxes win over built-in ones with the same extension.
+
+```xml
+<syntax name="Lua" extensions="lua" filenames="" shebang="lua">
+  <style class="keyword" color="magenta" bold="true"/>
+  <region class="comment" start="--[[" end="]]" multiline="true"/>
+  <region class="comment" start="--" end="$"/>
+  <region class="string" start="&quot;" end="&quot;" escape="\"/>
+  <keywords class="keyword">and break do else end for function if local</keywords>
+  <pattern class="number" regex="[0-9][0-9a-zA-Z_.]*"/>
+</syntax>
+```
+
+* `region` — from `start` to `end` (`$` = end of line); `escape` skips the next
+  character; `multiline="true"` lets it continue on the following lines.
+* `keywords` — whole words; `ignore-case="true"` is optional.
+* `pattern` — a regular expression (Rust `regex` syntax) that must match at the position.
+* `style` — colour (`black red green yellow blue magenta cyan gray darkgray white`,
+  the `light…` variants, or `#rrggbb`) and `bold`/`italic`/`underline` for a class.
+  Classes without a style use defaults for `comment string keyword type number
+  constant preproc function builtin tag attribute variable heading emphasis link code`.
+
+Rules are tried in file order at each position; the first match wins.
+
+## Design decisions
+
+Points the specification leaves open, and how this implementation settles them:
+
+| Topic | Decision |
+|---|---|
+| Words | Letters and digits of any script (ASCII `A-Z a-z 0-9` included) and `_`; whitespace and punctuation separate words. |
+| Columns | Grapheme clusters, so Hangul or emoji count as one column. |
+| Cursor | Sits on a character; `i` inserts before it, `b` takes K characters starting with it. |
+| `r` (take line) | Adds the line as a new window row when the window already has text. |
+| Escape | Checked on `Enter` and on modified Enter; `Esc` also stops typing without removing a row. |
+| Undo | Branchless stack of diffs. A whole window session (from `w` to `i`/`a`/`d`) is one step, as is one delete-mode `Enter`. |
+| Duplicate markers | Only src or only dst marks that one line. Markers follow edits and stay until `q`. |
+| `q n o` in waiting | Same as `Q N O` in navigation mode, guarded when the window has text. |
+| Window width | Up to the right edge by default; when fewer than 12 cells remain there, a 24-cell window is right-aligned to the cursor. A window taller than the screen scrolls inside. |
+| Highlighting | Applied to document text in every mode; window text is plain. |
+| Tabs | Shown as four cells. |
+| Snippets | Stored as JSON in the platform data directory (`…/witmed/snippets.json`). |
+
+## Not applicable to the terminal frontend
+
+* **Text-field input mode** needs a GUI or web frontend. The input-mode button
+  (`F2`) is shown, and pressing it explains that only key-code mode is available.
+* **Cursor geometry from a hidden 320-character string** (re-measured on resize
+  and after 400 ms) applies to GUI rendering only.
+
+`witmed-core` has no terminal or file-system code and builds for
+`wasm32-unknown-unknown`, so a GUI or web frontend can reuse it.
+
+## Project layout
+
+```
+witmed-core/   document, diff undo stack, modal state machine, completion, syntax engine
+  syntax/      built-in XML rule files
+  tests/       flow tests driving the editor key by key
+witmed-tui/    terminal frontend (ratatui/crossterm): rendering, keys, files, syntax registration
+```
 
 ## Known limits
 
-- The buffer is a plain list of lines; very large files need a rope.
-- Completion re-scans every word in the document on each keystroke.
-- Only UTF-8 files open.
-- OS error texts (for example "file not found" from the system) come in the OS's own language.
-  Errors in syntax definitions (with their line numbers) are always in English.
-- Highlighting rescans from the top of the file after each edit, up to the last visible line.
-- Rules see one line at a time; only `multiline` regions carry over to the next line.
+* Mouse support is limited to the button bar.
+* Shift-Enter is detected on Windows and in terminals with the kitty keyboard
+  protocol; elsewhere use Ctrl-J or Alt-Enter.
+* Highlighting is line-based; constructs that depend on wider context (heredocs,
+  nested template strings, Perl regex literals) are approximated.

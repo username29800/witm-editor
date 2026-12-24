@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<syntax name="Shell" extensions="sh bash zsh ksh" filenames=".bashrc .bash_profile .bash_login .bash_logout .profile .zshrc .zshenv .zprofile .zlogin .zlogout PKGBUILD" shebang="sh bash zsh ksh dash ash">
+  <pattern class="variable" regex="\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9#?@*!$-]"/>
+  <region class="comment" start="#" end="$"/>
+  <region class="string" start="&quot;" end="&quot;" escape="\" multiline="true"/>
+  <region class="string" start="'" end="'" multiline="true"/>
+  <keywords class="keyword">case coproc do done elif else esac fi for function if in select then time until while</keywords>
+  <keywords class="builtin">alias bg bind break builtin cd command continue declare echo eval exec exit export false fc fg getopts hash jobs kill let local logout popd printf pushd pwd read readonly return set shift source test trap true type typeset ulimit umask unalias unset wait autoload setopt unsetopt zstyle compdef</keywords>
+  <pattern class="number" regex="[0-9][0-9a-zA-Z_.]*"/>
+</syntax>

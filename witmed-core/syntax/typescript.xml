@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<syntax name="TypeScript" extensions="ts mts cts tsx">
+  <region class="comment" start="//" end="$"/>
+  <region class="comment" start="/*" end="*/" multiline="true"/>
+  <region class="string" start="`" end="`" escape="\" multiline="true"/>
+  <region class="string" start="&quot;" end="&quot;" escape="\"/>
+  <region class="string" start="'" end="'" escape="\"/>
+  <pattern class="preproc" regex="@[A-Za-z_][A-Za-z0-9_.]*"/>
+  <keywords class="keyword">async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while with yield abstract as asserts declare enum implements infer interface is keyof module namespace override private protected public readonly satisfies type unique</keywords>
+  <keywords class="type">any bigint boolean never number object string symbol unknown void</keywords>
+  <keywords class="constant">null undefined true false NaN Infinity</keywords>
+  <pattern class="type" regex="[A-Z][A-Za-z0-9_]*"/>
+  <pattern class="number" regex="[0-9][0-9a-zA-Z_.]*"/>
+</syntax>

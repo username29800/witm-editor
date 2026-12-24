@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<syntax name="C++" extensions="cpp cc cxx c++ hpp hh hxx h++ ipp tpp inl">
+  <region class="comment" start="//" end="$"/>
+  <region class="comment" start="/*" end="*/" multiline="true"/>
+  <region class="string" start="R&quot;(" end=")&quot;" multiline="true"/>
+  <region class="string" start="&quot;" end="&quot;" escape="\"/>
+  <pattern class="string" regex="'(\\.|[^\\'])+'"/>
+  <pattern class="preproc" regex="^\s*#\s*[a-zA-Z_]+"/>
+  <keywords class="keyword">auto break case const continue default do else enum extern for goto if inline register restrict return sizeof static struct switch typedef union volatile while _Alignas _Alignof _Atomic _Generic _Noreturn _Static_assert _Thread_local alignas alignof and asm catch class co_await co_return co_yield concept consteval constexpr constinit const_cast decltype delete dynamic_cast explicit export final friend mutable namespace new noexcept not operator or override private protected public reinterpret_cast requires static_assert static_cast template this thread_local throw try typeid typename using virtual xor</keywords>
+  <keywords class="type">void char short int long float double signed unsigned bool _Bool _Complex size_t ssize_t ptrdiff_t intptr_t uintptr_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t FILE wchar_t char8_t char16_t char32_t std string vector map set unique_ptr shared_ptr optional</keywords>
+  <keywords class="constant">NULL nullptr true false</keywords>
+  <pattern class="number" regex="[0-9][0-9a-zA-Z_.]*"/>
+</syntax>

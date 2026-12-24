@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<syntax name="Perl" extensions="pl pm t psgi" shebang="perl">
+  <region class="comment" start="=pod" end="=cut" multiline="true"/>
+  <region class="comment" start="=head" end="=cut" multiline="true"/>
+  <region class="comment" start="=begin" end="=cut" multiline="true"/>
+  <pattern class="variable" regex="[$@%][A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*|\$#[A-Za-z_]+|\$[0-9_&amp;!@/\\;,.]"/>
+  <region class="comment" start="#" end="$"/>
+  <region class="string" start="&quot;" end="&quot;" escape="\"/>
+  <region class="string" start="'" end="'" escape="\"/>
+  <keywords class="keyword">BEGIN END __END__ __DATA__ and cmp continue do else elsif eq for foreach ge gt if last le local lt my ne next no not or our package redo require return sub unless until use while xor</keywords>
+  <keywords class="builtin">print printf say open close chomp chop die warn eval exists defined delete each keys values push pop shift unshift split join map grep sort reverse sprintf length substr index lc uc ref bless scalar wantarray</keywords>
+  <pattern class="number" regex="[0-9][0-9a-zA-Z_.]*"/>
+</syntax>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<syntax name="C#" extensions="cs csx">
+  <region class="comment" start="//" end="$"/>
+  <region class="comment" start="/*" end="*/" multiline="true"/>
+  <region class="string" start="&quot;&quot;&quot;" end="&quot;&quot;&quot;" multiline="true"/>
+  <region class="string" start="@&quot;" end="&quot;" multiline="true"/>
+  <region class="string" start="&quot;" end="&quot;" escape="\"/>
+  <pattern class="string" regex="'(\\.|[^\\'])+'"/>
+  <pattern class="preproc" regex="^\s*#\s*[a-zA-Z_]+"/>
+  <keywords class="keyword">abstract as async await base break case catch checked class const continue default delegate do else enum event explicit extern finally fixed for foreach get goto if implicit in init interface internal is lock namespace new operator out override params partial private protected public readonly record ref required return sealed set sizeof stackalloc static struct switch this throw try typeof unchecked unsafe using value var virtual volatile when where while with yield</keywords>
+  <keywords class="type">bool byte char decimal double dynamic float int long nint nuint object sbyte short string uint ulong ushort void</keywords>
+  <keywords class="constant">null true false</keywords>
+  <pattern class="type" regex="[A-Z][A-Za-z0-9_]*"/>
+  <pattern class="number" regex="[0-9][0-9a-zA-Z_.]*"/>
+</syntax>
