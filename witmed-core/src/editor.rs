@@ -898,7 +898,7 @@ impl Editor {
                     c.index = (c.index + 1) % n;
                     return;
                 }
-                Key::Char('e') => return self.accept_completion(),
+                Key::Char('l') => return self.accept_completion(),
                 Key::Backspace | Key::Esc => {
                     self.win().completion = None;
                     return;
@@ -1503,7 +1503,7 @@ impl Editor {
                 Phase::Active if w.completion.is_some() => {
                     it("d/↑", "previous", "이전 항목", c('d'));
                     it("f/↓", "next", "다음 항목", c('f'));
-                    it("e", "insert", "입력", c('e'));
+                    it("l", "insert", "입력", c('l'));
                     it("backspace", "leave list", "목록 나가기", Some(Key::Backspace));
                     it("enter", "leave + newline", "나가기 + 줄바꿈", Some(Key::Enter));
                     it("mod-enter", "newline", "줄바꿈", Some(Key::ForceNewline));
