@@ -30,8 +30,8 @@ A `FILE` that does not exist opens as an empty buffer bound to that path.
  ⇄F6  ◀F7  w:window e:wrap r:repeat move …                1/2 F8▶  ⇄F6     ← button bar
   1 fn main() {
   2     let x = 1;                 ← cursor line (window anchor)
-        typed text                  ← window rows (shaded)
-        lines 1  chars 10  row 1 col 11     ← window status row
+    typed text                     ← window rows (shaded, full line width)
+    lines 1  chars 10  row 1 col 11         ← window status row
   3 }                              ← covered lines move down
  NAVIGATE │ src/main.rs [+]    message …                  Rust  2:9          ← status line
 ```
@@ -40,9 +40,10 @@ A `FILE` that does not exist opens as an empty buffer bound to that path.
   state as `key:function`. Buttons at both ends scroll pages (`F7`/`F8`) and
   move the bar (`F6`), cycling top → bottom → right → left. Items can be clicked.
 * **Inline window** — opens on the line after the cursor with one input row and
-  a status row; each newline adds a row and the window never shrinks. Its top-left
-  corner sits under the cursor. Near the right edge the top-right corner is used,
-  near the bottom of the screen the window opens above the cursor line.
+  a status row; each newline adds a row and the window never shrinks. It spans
+  the whole line area, whatever the cursor column; its top-left corner sits at
+  the start of the line under the cursor line. Near the bottom of the screen the
+  window opens above the cursor line instead.
 * **Status line** — mode, file, unsaved mark, messages, syntax name, position.
 
 ## Modes and keys
@@ -98,7 +99,7 @@ session (newest first) and words within 1 kB before and after the cursor
 | `s` / `l` / `p` | save as snippet / replace with a snippet / append a snippet |
 | `D` | snippet menu: browse and delete |
 | `e` | type into the window again |
-| `c` | window settings: size (`WIDTHxROWS`, width 0 = to the edge) and escape pattern |
+| `c` | window settings: starting rows and escape pattern |
 | `S` | save the file |
 | `q` / `n` / `o` | quit / new buffer / open a file |
 | `shift` | one-shot shift button: the next key is upper-case |
@@ -189,7 +190,7 @@ Points the specification leaves open, and how this implementation settles them:
 | Undo | Branchless stack of diffs. A whole window session (from `w` to `i`/`a`/`d`) is one step, as is one delete-mode `Enter`. |
 | Duplicate markers | Only src or only dst marks that one line. Markers follow edits and stay until `q`. |
 | `q n o` in waiting | Same as `Q N O` in navigation mode, guarded when the window has text. |
-| Window width | Up to the right edge by default; when fewer than 12 cells remain there, a 24-cell window is right-aligned to the cursor. A window taller than the screen scrolls inside. |
+| Window width | The window spans the whole line area (from the left edge of the text to the right edge), whatever the cursor column. It opens below the anchor line, or above it when there is no room below. A window taller than the screen scrolls inside. |
 | Highlighting | Applied to document text in every mode; window text is plain. |
 | Tabs | Shown as four cells. |
 | Snippets | Stored as JSON in the platform data directory (`…/witmed/snippets.json`). |

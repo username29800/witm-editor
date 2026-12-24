@@ -428,40 +428,9 @@ fn draw_text(buf: &mut Buffer, app: &mut App, area: Rect) -> TextOut {
     }
     rows.truncate(th);
 
-    // Window placement: its top-left corner is under the anchor; when the
-    // window does not fit to the right, its top-right corner is used.
-    let (wx, ww) = match win {
-        Some(w) => {
-            let line = &lines[w.anchor.line];
-            let ax = if wrap {
-                let (a, _) = segs(w.anchor.line)
-                    .into_iter()
-                    .rfind(|(a, _)| *a <= w.anchor.col)
-                    .unwrap_or((0, 0));
-                width_to(line, w.anchor.col) - width_to(line, a)
-            } else {
-                width_to(line, w.anchor.col).saturating_sub(hs)
-            }
-            .min(tw - 1);
-            let want = ed.config.width;
-            if want == 0 {
-                if tw - ax >= 12 {
-                    (ax, tw - ax)
-                } else {
-                    let ww = tw.min(24);
-                    ((ax + 1).saturating_sub(ww), ww)
-                }
-            } else {
-                let ww = want.min(tw);
-                if ax + ww <= tw {
-                    (ax, ww)
-                } else {
-                    ((ax + 1).saturating_sub(ww), ww)
-                }
-            }
-        }
-        None => (0, 0),
-    };
+    // The window spans the whole line area; the anchor line only decides
+    // whether it opens below (top-left corner at the anchor) or above.
+    let (wx, ww) = if win.is_some() { (0, tw) } else { (0, 0) };
     let wx_abs = area.x + (gutter + wx) as u16;
 
     let syn = app.syntax.and_then(|i| app.syntaxes.get(i));
@@ -728,13 +697,26 @@ mod tests {
         assert!(s[7].contains("lines 1"), "{s:#?}");
         assert!(s[1].contains("a2"), "{s:#?}");
 
+    }
+
+    #[test]
+    fn window_spans_the_line_area_wherever_the_cursor_is() {
         let mut a = app(&format!("{}\n", "x".repeat(35)), "t.txt");
-        a.ed.config.width = 20;
         a.act(Action::Key(Key::Char('-')));
         a.act(Action::Key(Key::Char('w')));
-        // gutter 5 + text 35 = 40 columns; the window's right edge meets the cursor.
+        for c in "hi".chars() {
+            a.act(Action::Key(Key::Char(c)));
+        }
+        // gutter 5 + text 35 = 40 columns: the window starts right after the
+        // gutter and runs to the right edge, not from the cursor.
         let s = screen(&mut a, 40, 8);
-        assert_eq!(&s[3][20..27], " lines ", "{s:#?}");
+        assert_eq!(&s[2][..7], "     hi", "{s:#?}");
+        assert!(s[3][5..].contains("lines"), "{s:#?}");
+        let mut t = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        t.draw(|f| draw(f, &mut a)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let bg = buf[(5, 3)].bg;
+        assert!((5..40).all(|x| buf[(x, 3)].bg == bg), "status row spans the width");
     }
 
     #[test]

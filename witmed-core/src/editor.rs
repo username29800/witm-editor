@@ -164,8 +164,6 @@ pub struct SnippetMenu {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// Window width in cells; 0 = up to the edge of the text area.
-    pub width: usize,
     /// Content rows a new window starts with.
     pub min_rows: usize,
     /// A window line equal to this, followed by a newline, ends typing.
@@ -174,7 +172,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { width: 0, min_rows: 1, escape: ".".into() }
+        Config { min_rows: 1, escape: ".".into() }
     }
 }
 
@@ -1049,8 +1047,8 @@ impl Editor {
             Key::Char('p') => self.open_picker(PickKind::Append),
             Key::Char('e') => self.win().phase = Phase::Active,
             Key::Char('c') => {
-                let l = self.t("Window size: width x rows (width 0 = to the edge)", "창 크기: 너비x줄 수 (너비 0 = 끝까지)");
-                let init = format!("{}x{}", self.config.width, self.config.min_rows);
+                let l = self.t("Window size: rows", "창 크기: 줄 수");
+                let init = self.config.min_rows.to_string();
                 self.ask(PromptKind::WindowSize, l, &init);
             }
             Key::Char('D') => {
@@ -1380,18 +1378,10 @@ impl Editor {
                 }
             }
             PromptKind::WindowSize => {
-                let mut parts = input.splitn(2, ['x', 'X', '*', ' ']);
-                let w = parts.next().unwrap_or("").trim().parse::<usize>();
-                let h = parts.next().map(|h| h.trim().parse::<usize>());
-                match (w, h) {
-                    (Ok(w), None) => self.config.width = w,
-                    (Ok(w), Some(Ok(h))) if h > 0 => {
-                        self.config.width = w;
-                        self.config.min_rows = h;
-                    }
-                    _ => {
-                        return self.say("Use WIDTHxROWS, e.g. 40x2", "너비x줄 수 형식으로 입력하세요 (예: 40x2)");
-                    }
+                // The window always spans the line area, so only its height is set.
+                match input.parse::<usize>() {
+                    Ok(h) if h > 0 => self.config.min_rows = h,
+                    _ => return bad_number(self),
                 }
                 let rows = self.config.min_rows;
                 if let Some(w) = &mut self.window {
