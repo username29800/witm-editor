@@ -125,9 +125,14 @@ step), `q` goes back. `hjkl0-` move.
 
 `r` toggles a cursor marker at the cursor; `s` and `d` place the src and dst
 markers, and every line in the src–dst range gets a marker at its start (moving
-either end redraws them). `w` opens a window whose result goes to **every marker**;
-there `r` and `b` only delete text at the markers. Finishing the window returns to
-duplicate mode; `q` returns to navigation mode. Without markers no window opens.
+either end redraws them; there is one src–dst pair). The cursor only places
+markers. `w` opens a window whose result goes to **every marker**. In that window
+`r` takes the line of every marker and `b` takes K characters at every marker,
+in line order, one window line each. If the window still has one line per marker
+when it closes, line *i* goes back to marker *i*, so each line can be edited on
+its own; if the line count changed, every marker gets the whole window text.
+Finishing the window returns to duplicate mode; `q` returns to navigation mode.
+Delete mode cannot be entered from here, and without markers no window opens.
 
 ## Syntax highlighting
 

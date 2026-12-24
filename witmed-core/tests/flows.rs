@@ -151,16 +151,66 @@ fn duplicate_cursor_markers_and_no_marker_guard() {
 }
 
 #[test]
-fn duplicate_take_only_deletes() {
+fn duplicate_take_lines_one_per_marker() {
     let mut ed = editor("abcd\nefgh\nij\n");
     typ(&mut ed, "msjdw");
     ed.handle(Key::Esc);
-    typ(&mut ed, "b2\n");
-    assert_eq!(lines(&ed), ["cd", "gh", "ij"]);
-    assert!(ed.window.as_ref().unwrap().is_empty());
+    // r takes the line of every marker, in line order, one window line each.
     typ(&mut ed, "r");
     assert_eq!(lines(&ed), ["", "", "ij"]);
-    typ(&mut ed, "d"); // discarding on empty lines deletes them
+    assert_eq!(ed.window.as_ref().unwrap().lines, ["abcd", "efgh"]);
+    // Edit each line, then insert: line i goes back to marker i.
+    typ(&mut ed, "e");
+    ed.handle(Key::Ctrl('p'));
+    ed.handle(Key::Ctrl('a'));
+    typ(&mut ed, "1:");
+    ed.handle(Key::Ctrl('n'));
+    ed.handle(Key::Ctrl('a'));
+    typ(&mut ed, "2:");
+    ed.handle(Key::Esc);
+    typ(&mut ed, "i");
+    assert_eq!(lines(&ed), ["1:abcd", "2:efgh", "ij"]);
+    assert_eq!(ed.mode, Mode::Duplicate);
+    // The whole session is one undo step.
+    typ(&mut ed, "qu");
+    assert_eq!(lines(&ed), ["abcd", "efgh", "ij"]);
+}
+
+#[test]
+fn duplicate_take_chars_one_per_marker() {
+    let mut ed = editor("abcd\nefgh\nij\n");
+    typ(&mut ed, "msjjdw");
+    ed.handle(Key::Esc);
+    typ(&mut ed, "b2\n");
+    assert_eq!(lines(&ed), ["cd", "gh", ""]);
+    assert_eq!(ed.window.as_ref().unwrap().lines, ["ab", "ef", "ij"]);
+    // Append: each marker line gets its own run back at its end.
+    typ(&mut ed, "a");
+    assert_eq!(lines(&ed), ["cdab", "ghef", "ij"]);
+}
+
+#[test]
+fn duplicate_take_then_changed_line_count_uses_whole_text() {
+    let mut ed = editor("ab\ncd\n");
+    typ(&mut ed, "msjdw");
+    ed.handle(Key::Esc);
+    typ(&mut ed, "r");
+    typ(&mut ed, "e");
+    ed.handle(Key::ForceNewline);
+    typ(&mut ed, "x");
+    ed.handle(Key::Esc);
+    typ(&mut ed, "i");
+    // Three window lines for two markers: every marker gets all of it.
+    assert_eq!(lines(&ed), ["ab", "cd", "x", "ab", "cd", "x"]);
+}
+
+#[test]
+fn duplicate_take_then_discard_deletes_lines() {
+    let mut ed = editor("abcd\nefgh\nij\n");
+    typ(&mut ed, "msjdw");
+    ed.handle(Key::Esc);
+    typ(&mut ed, "r");
+    typ(&mut ed, "d"); // discarding on emptied lines deletes them
     assert_eq!(lines(&ed), ["ij"]);
     assert_eq!(ed.mode, Mode::Duplicate);
 }

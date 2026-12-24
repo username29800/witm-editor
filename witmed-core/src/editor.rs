@@ -91,6 +91,17 @@ pub struct Window {
     pub from_duplicate: bool,
     pub completion: Option<Completion>,
     pub chain: Option<Chain>,
+    /// Duplicate origin: what `r` / `b` took, one window line per target.
+    taken: Option<Taken>,
+}
+
+/// What `r` / `b` took from the markers of a duplicate-mode window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    /// Whole lines, one per marker line.
+    Lines,
+    /// Characters, one run per marker.
+    Chars,
 }
 
 impl Window {
@@ -796,6 +807,7 @@ impl Editor {
             from_duplicate,
             completion: None,
             chain: None,
+            taken: None,
         });
         self.begin_tx();
     }
@@ -1070,6 +1082,33 @@ impl Editor {
     }
 
     /// Unique marker lines, last first.
+    /// Duplicate-origin targets in line order: the start of every marker
+    /// line after `r`, every marker otherwise.
+    fn dup_targets(&self, taken: Option<Taken>) -> Vec<Pos> {
+        if taken == Some(Taken::Lines) {
+            let mut v: Vec<Pos> = self.markers().iter().map(|p| Pos::new(p.line, 0)).collect();
+            v.dedup();
+            v
+        } else {
+            self.markers()
+        }
+    }
+
+    /// Text for each duplicate-origin target, in line order. When `r` / `b`
+    /// filled the window and it still has one line per target, line `i`
+    /// goes to target `i`; otherwise every target gets the whole text.
+    /// The flag is true when each target gets its own line.
+    fn dup_writes(&self) -> (Vec<(Pos, String)>, bool) {
+        let w = self.window.as_ref().expect("window is open");
+        let targets = self.dup_targets(w.taken);
+        if w.taken.is_some() && w.lines.len() == targets.len() {
+            (targets.into_iter().zip(w.lines.iter().cloned()).collect(), true)
+        } else {
+            let text = w.text();
+            (targets.into_iter().map(|p| (p, text.clone())).collect(), false)
+        }
+    }
+
     fn marker_lines_desc(&self) -> Vec<usize> {
         let mut v: Vec<usize> = self.markers().iter().map(|p| p.line).collect();
         v.dedup();
@@ -1083,28 +1122,37 @@ impl Editor {
         let dup = w.from_duplicate;
         match how {
             Finish::Insert => {
-                if !text.is_empty() {
-                    let targets = if dup { self.markers() } else { vec![self.cursor] };
-                    for p in targets.into_iter().rev() {
-                        self.apply(Edit::insert(p, text.clone()));
+                if dup {
+                    for (p, t) in self.dup_writes().0.into_iter().rev() {
+                        self.apply(Edit::insert(p, t));
                     }
-                    if !dup {
-                        let end = advance(self.cursor, &text);
-                        self.cursor = Pos::new(end.line, end.col.saturating_sub(1));
-                    }
+                } else if !text.is_empty() {
+                    self.apply(Edit::insert(self.cursor, text.clone()));
+                    let end = advance(self.cursor, &text);
+                    self.cursor = Pos::new(end.line, end.col.saturating_sub(1));
                 }
             }
             Finish::Append => {
-                if !text.is_empty() {
-                    let lines = if dup { self.marker_lines_desc() } else { vec![self.cursor.line] };
-                    for l in lines {
-                        let at = Pos::new(l, self.doc.line_len(l));
-                        self.apply(Edit::insert(at, text.clone()));
+                if dup {
+                    let (mut writes, per_target) = self.dup_writes();
+                    // Several targets on one line append once: their own
+                    // lines joined in order, or the shared text.
+                    writes.dedup_by(|b, a| {
+                        let same = a.0.line == b.0.line;
+                        if same && per_target {
+                            a.1.push_str(&b.1);
+                        }
+                        same
+                    });
+                    for (p, t) in writes.into_iter().rev() {
+                        let at = Pos::new(p.line, self.doc.line_len(p.line));
+                        self.apply(Edit::insert(at, t));
                     }
-                    if !dup {
-                        let end = advance(Pos::new(self.cursor.line, 0), &text);
-                        self.cursor = Pos::new(end.line, usize::MAX);
-                    }
+                } else if !text.is_empty() {
+                    let at = Pos::new(self.cursor.line, self.doc.line_len(self.cursor.line));
+                    self.apply(Edit::insert(at, text.clone()));
+                    let end = advance(Pos::new(self.cursor.line, 0), &text);
+                    self.cursor = Pos::new(end.line, usize::MAX);
                 }
             }
             Finish::Discard => {
@@ -1120,15 +1168,31 @@ impl Editor {
         self.close_window();
     }
 
-    /// `r`: move the current line into the window (duplicate origin: empty
-    /// the lines at every marker).
+    /// Duplicate origin: moves what `r` / `b` took from the targets (in line
+    /// order) into the window, one line each.
+    fn take_into_window(&mut self, kind: Taken, taken: Vec<String>) {
+        let w = self.win();
+        if w.is_empty() {
+            w.lines = taken;
+        } else {
+            w.lines.extend(taken);
+        }
+        w.taken = Some(kind);
+        let last = w.lines.len() - 1;
+        w.cur = Pos::new(last, glen(&w.lines[last]));
+        w.grow();
+    }
+
+    /// `r`: move the current line into the window (duplicate origin: the
+    /// line of every marker, in line order, one window line each).
     fn take_line(&mut self) {
         if self.win().from_duplicate {
-            for l in self.marker_lines_desc() {
-                let t = self.doc.line(l).to_string();
-                self.apply(Edit::delete(Pos::new(l, 0), t));
+            let targets = self.dup_targets(Some(Taken::Lines));
+            let taken: Vec<String> = targets.iter().map(|p| self.doc.line(p.line).to_string()).collect();
+            for (p, t) in targets.into_iter().zip(taken.iter()).rev() {
+                self.apply(Edit::delete(p, t.clone()));
             }
-            return;
+            return self.take_into_window(Taken::Lines, taken);
         }
         let l = self.cursor.line;
         let t = self.doc.line(l).to_string();
@@ -1146,26 +1210,26 @@ impl Editor {
     }
 
     /// `b`: move `k` characters starting at the cursor to the end of the
-    /// window (duplicate origin: delete them at every marker).
+    /// window (duplicate origin: from every marker, in line order, one
+    /// window line each).
     fn take_chars(&mut self, k: usize) {
-        let dup = self.win().from_duplicate;
-        let targets = if dup { self.markers() } else { vec![self.cursor] };
-        let mut taken = String::new();
-        for p in targets.into_iter().rev() {
-            let line = self.doc.line(p.line);
-            let t = gslice(line, p.col, p.col + k).to_string();
-            if !t.is_empty() {
-                taken = t.clone();
-                self.apply(Edit::delete(p, t));
+        if self.win().from_duplicate {
+            let targets = self.dup_targets(Some(Taken::Chars));
+            let taken: Vec<String> =
+                targets.iter().map(|p| gslice(self.doc.line(p.line), p.col, p.col + k).to_string()).collect();
+            for (p, t) in targets.into_iter().zip(taken.iter()).rev() {
+                self.apply(Edit::delete(p, t.clone()));
             }
+            return self.take_into_window(Taken::Chars, taken);
         }
-        if !dup {
-            let w = self.win();
-            let last = w.lines.len() - 1;
-            w.lines[last].push_str(&taken);
-            w.cur = Pos::new(last, glen(&w.lines[last]));
-            self.clamp_cursor();
-        }
+        let p = self.cursor;
+        let taken = gslice(self.doc.line(p.line), p.col, p.col + k).to_string();
+        self.apply(Edit::delete(p, taken.clone()));
+        let w = self.win();
+        let last = w.lines.len() - 1;
+        w.lines[last].push_str(&taken);
+        w.cur = Pos::new(last, glen(&w.lines[last]));
+        self.clamp_cursor();
     }
 
     fn open_picker(&mut self, kind: PickKind) {
@@ -1607,8 +1671,13 @@ impl Editor {
                     it("i", "insert at cursor", "커서 위치에 삽입", c('i'));
                     it("a", "append to line", "줄 끝에 추가", c('a'));
                     it("f", "chain search", "연쇄 검색", c('f'));
-                    it("r", "take line", "줄 가져오기", c('r'));
-                    it("b", "take chars", "글자 가져오기", c('b'));
+                    if w.from_duplicate {
+                        it("r", "take marker lines", "마커 줄 가져오기", c('r'));
+                        it("b", "take chars at markers", "마커 글자 가져오기", c('b'));
+                    } else {
+                        it("r", "take line", "줄 가져오기", c('r'));
+                        it("b", "take chars", "글자 가져오기", c('b'));
+                    }
                     it("d", "discard", "폐기", c('d'));
                     it("s", "save snippet", "스니펫 저장", c('s'));
                     it("p", "append snippet", "스니펫 덧붙이기", c('p'));
