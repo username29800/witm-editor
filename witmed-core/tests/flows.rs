@@ -70,7 +70,7 @@ fn completion_list_keys() {
     typ(&mut ed, "wal\n");
     let items = ed.window.as_ref().unwrap().completion.as_ref().unwrap().items.clone();
     assert_eq!(items, ["alphabet", "alpine"]);
-    typ(&mut ed, "fd");
+    typ(&mut ed, "fdfe");
     assert_eq!(ed.window.as_ref().unwrap().lines, ["alpine"]);
     // Enter inside the list leaves it and inserts a newline.
     typ(&mut ed, " al\n");
