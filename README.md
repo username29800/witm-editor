@@ -82,7 +82,7 @@ newline is removed and the window goes to the waiting state.
 
 **Completion**: `Enter` after a partial word opens a list of words typed in this
 session (newest first) and words within 1 kB before and after the cursor
-(nearest first). In the list: `d` previous, `f` next, `l` insert,
+(nearest first). In the list: `e` previous, `f` next, `l` insert,
 `Backspace` leave, `Enter` leave and insert a newline.
 `Shift-Enter` or `Ctrl/Alt/Super-Enter` (also `Ctrl-J`) inserts a newline without completion.
 

@@ -906,7 +906,7 @@ impl Editor {
         if let Some(c) = &mut self.win().completion {
             let n = c.items.len();
             match key {
-                Key::Char('d') | Key::Up => {
+                Key::Char('e') | Key::Up => {
                     c.index = (c.index + n - 1) % n;
                     return;
                 }
@@ -1576,7 +1576,7 @@ impl Editor {
         if let Some(w) = &self.window {
             match w.phase {
                 Phase::Active if w.completion.is_some() => {
-                    it("d/↑", "previous", "이전 항목", c('d'));
+                    it("e/↑", "previous", "이전 항목", c('e'));
                     it("f/↓", "next", "다음 항목", c('f'));
                     it("l", "insert", "입력", c('l'));
                     it("backspace", "leave list", "목록 나가기", Some(Key::Backspace));
