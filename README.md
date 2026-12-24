@@ -55,7 +55,7 @@ A `FILE` that does not exist opens as an empty buffer bound to that path.
 | `h j k l` / arrows | left, down, up, right |
 | `0` / `-` | first / last character of the line |
 | `w` | open a window at the cursor |
-| `e` | toggle line wrapping |
+| `e` | toggle line wrapping (also applies inside the window: long window lines wrap and the window grows to fit them) |
 | `r` | repeat the last movement N times (asks for N) |
 | `d` / `m` | delete mode / duplicate mode |
 | `u` / `U` | undo / redo |

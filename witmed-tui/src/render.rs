@@ -13,7 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use witmed_core::syntax::{StyleDef, Syntax};
 use witmed_core::text::glen;
-use witmed_core::{Phase, Pos};
+use witmed_core::{Phase, Pos, Window};
 
 use crate::app::{Action, App, BarPos};
 
@@ -347,8 +347,38 @@ struct TextOut {
     win_status: Option<Rect>,
 }
 
+/// A window's content as display rows: (line, first grapheme, end). With
+/// wrapping on, long lines are split to `width`; when the cursor sits at the
+/// end of a line that exactly fills the last row, an empty row follows so
+/// the cursor has a cell.
+fn window_rows(w: &Window, wrap: bool, width: usize) -> Vec<(usize, usize, usize)> {
+    let mut v = Vec::new();
+    for (li, line) in w.lines.iter().enumerate() {
+        if !wrap {
+            v.push((li, 0, glen(line)));
+            continue;
+        }
+        let segs = wrap_segments(line, width);
+        let (a, b) = *segs.last().expect("at least one segment");
+        v.extend(segs.into_iter().map(|(a, b)| (li, a, b)));
+        if li == w.cur.line && w.cur.col == b && b > a && width_to(line, b) - width_to(line, a) >= width {
+            v.push((li, b, b));
+        }
+    }
+    v
+}
+
 fn draw_text(buf: &mut Buffer, app: &mut App, area: Rect) -> TextOut {
     let mut out = TextOut::default();
+    // With wrapping on, the window grows to fit its wrapped rows; like
+    // newlines, wrapped rows never make it shrink again.
+    if app.ed.wrap {
+        let gutter = app.ed.doc().lines().len().to_string().len().max(3) + 2;
+        let tw = (area.width as usize).saturating_sub(gutter).max(1);
+        if let Some(w) = app.ed.window.as_mut() {
+            w.rows = w.rows.max(window_rows(w, true, tw).len());
+        }
+    }
     let ed = &app.ed;
     let lines = ed.doc().lines();
     let n = lines.len();
@@ -518,20 +548,26 @@ fn draw_text(buf: &mut Buffer, app: &mut App, area: Rect) -> TextOut {
                 let st = Style::default().bg(WIN_BG).fg(Color::White);
                 fill(buf, r, st);
                 let content = h - 1;
-                let wtop = if w.cur.line >= content { w.cur.line + 1 - content } else { 0 };
-                let li = wtop + i;
-                let Some(text) = w.lines.get(li) else { continue };
-                let cur_x = width_to(&w.lines[w.cur.line], w.cur.col);
-                let whs = if cur_x + 1 >= ww { cur_x + 2 - ww } else { 0 };
+                let vis = window_rows(w, wrap, ww);
+                // Display row of the cursor: the last row of its line that
+                // starts at or before it.
+                let crow = vis.iter().rposition(|&(l, a, _)| l == w.cur.line && a <= w.cur.col).unwrap_or(0);
+                let wtop = if crow >= content { crow + 1 - content } else { 0 };
+                let vi = wtop + i;
+                let Some(&(li, a, b)) = vis.get(vi) else { continue };
+                let text = &w.lines[li];
+                let cur_line = &w.lines[w.cur.line];
+                let cur_x = width_to(cur_line, w.cur.col) - width_to(cur_line, vis[crow].1);
+                let whs = if wrap || cur_x + 1 < ww { 0 } else { cur_x + 2 - ww };
                 let mut cx = 0usize;
-                for g in text.graphemes(true) {
+                for g in text.graphemes(true).skip(a).take(b - a) {
                     let gwid = gw(g);
                     if cx >= whs && cx - whs + gwid <= ww {
                         put(buf, r.x + (cx - whs) as u16, y, g, gwid, st);
                     }
                     cx += gwid;
                 }
-                if w.phase == Phase::Active && li == w.cur.line {
+                if w.phase == Phase::Active && vi == crow {
                     out.win_cursor = Some((r.x + (cur_x - whs) as u16, y));
                 }
             }
@@ -717,6 +753,45 @@ mod tests {
         let buf = t.backend().buffer().clone();
         let bg = buf[(5, 3)].bg;
         assert!((5..40).all(|x| buf[(x, 3)].bg == bg), "status row spans the width");
+    }
+
+    #[test]
+    fn window_lines_wrap_when_wrapping_is_on() {
+        let mut a = app("x\n", "t.txt");
+        a.act(Action::Key(Key::Char('e'))); // wrap on
+        a.act(Action::Key(Key::Char('w')));
+        // 40 columns: gutter 5, so window rows hold 35 cells.
+        let text = format!("{}{}", "a".repeat(35), "b".repeat(10));
+        for c in text.chars() {
+            a.act(Action::Key(Key::Char(c)));
+        }
+        let s = screen(&mut a, 40, 10);
+        assert_eq!(&s[2][5..], "a".repeat(35), "{s:#?}");
+        assert!(s[3][5..].starts_with(&"b".repeat(10)), "{s:#?}");
+        assert!(s[4].contains("lines 1"), "{s:#?}");
+        assert_eq!(a.ed.window.as_ref().unwrap().rows, 2);
+        // Wrapped rows never shrink the window again.
+        for _ in 0..10 {
+            a.act(Action::Key(Key::Backspace));
+        }
+        let s = screen(&mut a, 40, 10);
+        assert!(s[4].contains("lines 1"), "{s:#?}");
+        assert_eq!(a.ed.window.as_ref().unwrap().rows, 2);
+        // The line now exactly fills its row, so the cursor at its end gets
+        // an empty row of its own.
+        let w = a.ed.window.as_ref().unwrap();
+        assert_eq!(window_rows(w, true, 35), [(0, 0, 35), (0, 35, 35)]);
+        assert!(s[3][5..].trim().is_empty(), "{s:#?}");
+
+        // With wrapping off the line scrolls sideways instead.
+        let mut a = app("x\n", "t.txt");
+        a.act(Action::Key(Key::Char('w')));
+        for c in text.chars() {
+            a.act(Action::Key(Key::Char(c)));
+        }
+        let s = screen(&mut a, 40, 10);
+        assert!(s[2].ends_with('b') || s[2].trim_end().ends_with('b'), "{s:#?}");
+        assert!(s[3].contains("lines 1"), "{s:#?}");
     }
 
     #[test]
